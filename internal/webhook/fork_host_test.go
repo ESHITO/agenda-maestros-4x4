@@ -36,7 +36,7 @@ func TestHostEventsAndMoments(t *testing.T) {
 		webhook.WhatsAppMomentForEvent(webhook.EventHostCancelled) != "" {
 		t.Error("WhatsAppMomentForEvent answered for a host event")
 	}
-	if len(webhook.WhatsAppMoments) != 9 || !webhook.ValidWhatsAppMoment(webhook.WhatsAppHostCreated) ||
+	if len(webhook.WhatsAppMoments) != 12 || !webhook.ValidWhatsAppMoment(webhook.WhatsAppHostCreated) ||
 		!webhook.ValidWhatsAppMoment(webhook.WhatsAppHostCancelled) || !webhook.IsHostMoment(webhook.WhatsAppHostCancelled) ||
 		!webhook.IsHostMoment(webhook.WhatsAppHostReminder5m) || webhook.IsHostMoment(webhook.WhatsAppReminder5m) ||
 		webhook.IsHostMoment(webhook.WhatsAppCancelled) {

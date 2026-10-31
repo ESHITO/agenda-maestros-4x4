@@ -4,7 +4,7 @@
   The agenda composes the message and sends it as data.whatsapp_message (to the client) or
   data.host_whatsapp_message (to the HOST - the mentor or support person attending, the
   "Avisos al mentor o soporte" section, internal/webhook/fork_host.go); FunnelChat only
-  forwards it. All nine texts are saved together with PUT
+  forwards it. All twelve texts (the client's seven, the host's five) are saved together with PUT
   /v1/event-types/{slug}/whatsapp-messages (an empty box = the built-in default, shown as the
   placeholder). "Ver ejemplo" asks the SERVER to render them (POST .../preview): the markers
   are never filled in here, so the example is exactly what would be sent, dropped lines
@@ -14,7 +14,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { api, type WhatsAppMessages, type WhatsAppMoment, type WhatsAppPreview } from '$lib/api';
-	import { CLIENT_MARKERS, HOST_MARKERS, isHostMoment, markerMisuse, type MarkerDef } from '$lib/host-notices';
+	import { CLIENT_MARKERS, HOST_MARKERS, isHostMoment, markerMisuse, missingReasonWarning, type MarkerDef } from '$lib/host-notices';
 	import { Button } from '$lib/components/ui/button';
 	import { Label } from '$lib/components/ui/label';
 	import { Textarea } from '$lib/components/ui/textarea';
@@ -29,19 +29,22 @@
 		{ key: 'reminder_morning', label: 'Recordatorio de la mañana', when: 'El día de la sesión, a la hora fijada en Webhooks.' },
 		{ key: 'reminder_1h', label: '1 hora antes', when: 'Una hora antes de empezar.' },
 		{ key: 'reminder_5m', label: '5 minutos antes', when: 'Cinco minutos antes de empezar.' },
-		{ key: 'cancelled', label: 'Cancelación', when: 'Cuando se cancela la sesión.' },
-		{ key: 'rescheduled', label: 'Reprogramación', when: 'Cuando cambia la fecha o la persona que atiende.' }
+		{ key: 'cancelled', label: 'Cancelación', when: 'Cuando se cancela la sesión, con el motivo que escribió quien la canceló.' },
+		{ key: 'rescheduled', label: 'Reprogramación', when: 'Cuando cambia la fecha.' },
+		{ key: 'reassigned', label: 'Cambio de mentor', when: 'Cuando la sesión pasa a otra persona (la fecha no cambia).' }
 	];
 	const HOST: MomentDef[] = [
-		{ key: 'host_created', label: 'Nueva sesión agendada', when: 'En cuanto el cliente agenda, o cuando le pasan la sesión a otra persona.' },
+		{ key: 'host_created', label: 'Nueva sesión agendada', when: 'En cuanto el cliente agenda.' },
 		{ key: 'host_reminder_5m', label: 'Faltan 5 minutos', when: 'Cinco minutos antes de empezar, con su enlace para entrar.' },
-		{ key: 'host_cancelled', label: 'Sesión cancelada', when: 'Cuando se cancela la sesión, con el motivo si lo escribieron.' }
+		{ key: 'host_cancelled', label: 'Sesión cancelada', when: 'Cuando se cancela la sesión, con el motivo si lo escribieron.' },
+		{ key: 'host_reassigned', label: 'Te asignaron una sesión', when: 'A quien recibe una sesión que otra persona le pasa (no si se la asignó él mismo).' },
+		{ key: 'host_unassigned', label: 'Pasaron tu sesión a otra persona', when: 'A quien la atendía, cuando otra persona se la pasa a alguien más (no si la pasó él mismo).' }
 	];
 	const MOMENTS: MomentDef[] = [...CLIENT, ...HOST];
 
 	const emptyTexts = (): Record<WhatsAppMoment, string> => ({
-		created: '', reminder_morning: '', reminder_1h: '', reminder_5m: '', cancelled: '', rescheduled: '',
-		host_created: '', host_reminder_5m: '', host_cancelled: ''
+		created: '', reminder_morning: '', reminder_1h: '', reminder_5m: '', cancelled: '', rescheduled: '', reassigned: '',
+		host_created: '', host_reminder_5m: '', host_cancelled: '', host_reassigned: '', host_unassigned: ''
 	});
 
 	let texts = $state<Record<WhatsAppMoment, string>>(emptyTexts());
@@ -67,8 +70,8 @@
 	// the section's first). Every key starts as null, not undefined: bind:ref={undefined} on a
 	// prop with a fallback throws.
 	let areas = $state<Record<WhatsAppMoment, HTMLTextAreaElement | null>>({
-		created: null, reminder_morning: null, reminder_1h: null, reminder_5m: null, cancelled: null, rescheduled: null,
-		host_created: null, host_reminder_5m: null, host_cancelled: null
+		created: null, reminder_morning: null, reminder_1h: null, reminder_5m: null, cancelled: null, rescheduled: null, reassigned: null,
+		host_created: null, host_reminder_5m: null, host_cancelled: null, host_reassigned: null, host_unassigned: null
 	});
 	let lastClient = $state<WhatsAppMoment>('created');
 	let lastHost = $state<WhatsAppMoment>('host_created');
@@ -198,11 +201,14 @@
 			maxlength={3000}
 			placeholder={defaults[m.key]}
 			aria-invalid={misuse[m.key] ? true : undefined}
-			aria-describedby={misuse[m.key] ? `wa-${m.key}-misuse` : undefined}
+			aria-describedby={misuse[m.key] ? `wa-${m.key}-misuse` : missingReasonWarning(m.key, texts[m.key]) ? `wa-${m.key}-noreason` : undefined}
 			class="min-h-32 resize-y font-sans text-base sm:text-sm"
 		/>
 		{#if misuse[m.key]}
 			<p id="wa-{m.key}-misuse" class="text-xs text-destructive" role="alert">{misuse[m.key]}</p>
+		{:else if missingReasonWarning(m.key, texts[m.key])}
+			<!-- Not an error (it still saves): the reason the panel requires would never reach WhatsApp. -->
+			<p id="wa-{m.key}-noreason" class="text-xs text-amber-700 dark:text-amber-400">{missingReasonWarning(m.key, texts[m.key])}</p>
 		{/if}
 		<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
 			<span>
@@ -272,8 +278,9 @@
 					</p>
 					<p class="text-sm text-muted-foreground">
 						Cada aviso necesita un webhook en la página Webhooks con su evento («Aviso al anfitrión: …» o
-						«Aviso al mentor/soporte: sesión cancelada») y los datos «Mensaje para el anfitrión» y «WhatsApp del
-						anfitrión»; los tres avisos pueden ir en el mismo webhook. En FunnelChat, el número es
+						«Aviso al mentor/soporte: …») y los datos «Mensaje para el anfitrión» y «WhatsApp del
+						anfitrión»; los cinco avisos pueden ir en el mismo webhook. Cuando alguien pasa una sesión a otra
+						persona, se avisa a quien la recibe y a quien la tenía, nunca a quien hizo el cambio. En FunnelChat, el número es
 						<code class="rounded bg-muted px-1 font-mono text-xs">data.host_whatsapp</code> y el texto
 						<code class="rounded bg-muted px-1 font-mono text-xs">data.host_whatsapp_message</code>.
 					</p>
@@ -318,7 +325,8 @@
 					{/each}
 					<p class="border-t pt-3 text-xs text-muted-foreground">
 						Así lo recibiría quien atiende la sesión. En el ejemplo la hora sale en tu zona horaria, como si
-						atendieras tú; a cada persona le llega en la suya.
+						atendieras tú; a cada persona le llega en la suya. En los cambios de mentor, «Carlos Ramírez» es la
+						otra persona y «Ana Torres» quien pasó la sesión.
 					</p>
 					{#each HOST as m, i (m.key)}
 						{@render bubble(m, i + 1)}

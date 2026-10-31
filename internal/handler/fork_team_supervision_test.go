@@ -230,7 +230,8 @@ func TestTeamReassign_sameAreaMoveAndRemap(t *testing.T) {
 	oSlug, oID := seedEventTypeHTTP(t, f.h, f.ownerKey)
 	_ = oSlug
 	whID := seedReminderWebhook(t, f.db, f.ownerID, "booking.rescheduled", []string{"id", "event_type_slug", "whatsapp_message"})
-	mustExec(t, f.db, `INSERT INTO event_type_whatsapp_messages (event_type_id, moment, body) VALUES (?, 'rescheduled', 'Tema: {tema}')`, f.tID)
+	// A reassignment's booking.rescheduled carries the "reassigned" text (webhook/fork_reassign.go).
+	mustExec(t, f.db, `INSERT INTO event_type_whatsapp_messages (event_type_id, moment, body) VALUES (?, 'reassigned', 'Tema: {tema}')`, f.tID)
 
 	// Refusals, in Spanish, before any write.
 	before := rf.state("bC")
@@ -250,9 +251,10 @@ func TestTeamReassign_sameAreaMoveAndRemap(t *testing.T) {
 	if got := rf.state("bC"); got != before {
 		t.Fatalf("a refused reassign wrote: %s -> %s", before, got)
 	}
-	if rec := rf.reassign("member-key-m1", "bC", "m2"); rec.Code != http.StatusForbidden ||
-		errorOf(t, rec) != "Solo el propietario y los administradores pasan una sesión a otra persona." {
-		t.Errorf("member: %d %q", rec.Code, errorOf(t, rec))
+	// A member may pass only a session they attend (member rules: TestTeamReassign_memberPassesOwnSession).
+	if rec := rf.reassign("member-key-m2", "bC", "m2"); rec.Code != http.StatusForbidden ||
+		errorOf(t, rec) != "Solo puedes pasar a otra persona las sesiones que atiendes tú." {
+		t.Errorf("another member: %d %q", rec.Code, errorOf(t, rec))
 	}
 
 	// To another mentor: host, seat, event type (their copy) and answers move together.
@@ -401,8 +403,20 @@ func TestTeamReassignCandidates(t *testing.T) {
 	if want := []string{"a1:", "m1:mentoria", "m2:mentoria", "m4:", "m5:soporte", "m6:soporte"}; !slices.Equal(got, want) {
 		t.Errorf("bO candidates = %v; want %v", got, want)
 	}
-	if rec := f.call(f.h.GetReassignCandidates, http.MethodGet, "/v1/bookings/bC/reassign-candidates", "", "member-key-m1", "id", "bC"); rec.Code != http.StatusForbidden {
-		t.Errorf("member: %d", rec.Code)
+	// The host of a Mentoría session (a mentor) gets the same list for their own session -
+	// other mentors and the template's owner, never themselves; another member is refused.
+	if got, want := cands("member-key-m1", "bC"), []string{"m2:mentoria", f.ownerID + ":"}; !slices.Equal(got, want) {
+		t.Errorf("bC candidates for its host m1 = %v; want %v", got, want)
+	}
+	if got, want := cands("member-key-m5", "bS"), []string{"m6:soporte", f.ownerID + ":"}; !slices.Equal(got, want) {
+		t.Errorf("bS candidates for its host m5 = %v; want %v", got, want)
+	}
+	if rec := f.call(f.h.GetReassignCandidates, http.MethodGet, "/v1/bookings/bC/reassign-candidates", "", "member-key-m2", "id", "bC"); rec.Code != http.StatusForbidden ||
+		errorOf(t, rec) != "Solo puedes pasar a otra persona las sesiones que atiendes tú." {
+		t.Errorf("another member: %d %q", rec.Code, errorOf(t, rec))
+	}
+	if rec := f.call(f.h.GetReassignCandidates, http.MethodGet, "/v1/bookings/bO/reassign-candidates", "", "member-key-m1", "id", "bO"); rec.Code != http.StatusForbidden {
+		t.Errorf("member on the owner's session: %d", rec.Code)
 	}
 	if rec := f.call(f.h.GetReassignCandidates, http.MethodGet, "/v1/bookings/nope/reassign-candidates", "", f.ownerKey, "id", "nope"); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown booking: %d", rec.Code)

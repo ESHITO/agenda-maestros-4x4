@@ -4,11 +4,16 @@ package handler
 // (internal/webhook/fork_host.go explains them).
 //
 //   - enqueueHostNotice: booking.host_created, called on one line from
-//     dispatchBookingConfirmation (every creation path) and from ReassignBooking (the new
-//     host); booking.host_cancelled, called on one line from cancelSideEffects (every cancel:
-//     panel, /manage and its /c short link, MCP - the unpaid-hold releases of
-//     stripe_booking.go and worker.Poll never go through it). booking.host_reminder_5m is
-//     the "webhook.reminder" job of kind host_5m (webhook_reminders.go).
+//     dispatchBookingConfirmation (every creation path); booking.host_cancelled, called on
+//     one line from cancelSideEffects (every cancel: panel, /manage and its /c short link,
+//     MCP - the unpaid-hold releases of stripe_booking.go and worker.Poll never go through
+//     it). booking.host_reminder_5m is the "webhook.reminder" job of kind host_5m
+//     (webhook_reminders.go).
+//   - teamReassignNotices: "Pasar a otra persona" (ReassignBooking, one line) -
+//     booking.host_reassigned to the NEW host and booking.host_unassigned to the PREVIOUS
+//     one, never to the person who did it; teamReassignContext marks the client's
+//     booking.rescheduled of that move so it carries the "reassigned" text
+//     (webhook/fork_reassign.go).
 //   - The host's room link: GET /h/{code} (fork_short_links.go) and, when no code can be
 //     made, the long link the webhook package asks hostRoomLink for. Both mint a UNIQUE
 //     host room token for the booking's CURRENT end and record its hash, with the host it
@@ -38,6 +43,15 @@ var (
 	cancelSideEffectsTimeout = 30 * time.Second
 	cancelNoticesTimeout     = 15 * time.Second
 )
+
+// hostCancelNoticeFor is whether cancelSideEffects tells hostID that their session was
+// cancelled, given who cancelled it (actorID, "" = the client's /manage page or the local MCP
+// operator). Never the person who did it (owner request, 31 Oct 2026, the same rule as
+// teamReassignNotices): a mentor, support person, admin or the owner cancelling a session they
+// host themselves gets no booking.host_cancelled; the client still gets booking.cancelled.
+func hostCancelNoticeFor(hostID, actorID string) bool {
+	return actorID == "" || actorID != hostID
+}
 
 // enqueueHostNotice queues event (a host notice) for b's CURRENT host - for a cancellation,
 // whoever hosted it when it was cancelled - with its cancellation reason ({motivo} of
@@ -71,6 +85,46 @@ func (h *Handler) enqueueHostNotice(ctx context.Context, event string, b *bookin
 	}); err != nil {
 		h.logger.ErrorContext(ctx, "enqueue host notice", "error", err, "event", event, "booking_id", b.ID)
 	}
+}
+
+// teamReassignNotices tells the two hosts of a session that just passed from prevHostID to
+// b.HostID (owner request, 31 Oct 2026: "si alguien me lo asigna, que salga como
+// notificación a los que han recibido dicha información"): the NEW host gets
+// booking.host_reassigned (the client's details, date in their own zone, who assigned it and
+// from whom), the PREVIOUS host booking.host_unassigned (who has it now, who passed it). The
+// person who did it is never told about their own action: a mentor passing their own
+// session gets no host_unassigned, an admin taking a session gets no host_reassigned.
+// Everything else is enqueueHostNotice's: best effort, nothing for an unpaid Stripe hold,
+// nothing for a host with no number or archived (webhook hostNotice).
+//
+// For host_unassigned the payload's host_id is the PREVIOUS host: it routes the notice to
+// their number and webhooks (and the owner's), and gives {fecha_mentor} their zone.
+func (h *Handler) teamReassignNotices(ctx context.Context, b *booking.Booking, prevHostID, actorID string) {
+	if b == nil || b.HostID == prevHostID {
+		return
+	}
+	rctx := webhook.WithReassignment(ctx, webhook.Reassignment{PreviousHostID: prevHostID, ActorID: actorID})
+	if b.HostID != actorID {
+		h.enqueueHostNotice(rctx, webhook.EventHostReassigned, b)
+	}
+	if prevHostID != "" && prevHostID != actorID {
+		prev := *b
+		prev.HostID = prevHostID
+		h.enqueueHostNotice(rctx, webhook.EventHostUnassigned, &prev)
+	}
+}
+
+// teamReassignContext is the context of a reassignment's booking.rescheduled (and of its
+// manage link): a FRESH cancelNoticesTimeout budget - the calendar calls and the e-mails
+// before it can spend the goroutine's 30 s, as in cancelSideEffects - marked as a
+// reassignment when the host really changed, so the client's text is "reassigned". A no-op
+// reassign (same host, API only) keeps upstream's plain booking.rescheduled.
+func (h *Handler) teamReassignContext(prevHostID, newHostID, actorID string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), cancelNoticesTimeout)
+	if newHostID != prevHostID {
+		ctx = webhook.WithReassignment(ctx, webhook.Reassignment{PreviousHostID: prevHostID, ActorID: actorID})
+	}
+	return ctx, cancel
 }
 
 // errNoHostRoom: the booking has no built-in video room to enter (none made, another

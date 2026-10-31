@@ -6,8 +6,22 @@ package handler
 // attends it now. Attendance of the room is fork_attendance.go.
 //
 //	GET  /v1/bookings/{id}/answers               primary host, any booking_hosts seat, owner, admins
-//	POST /v1/bookings/{id}/reassign              admins; TeamReassignGuard (same-área rule, Spanish)
-//	GET  /v1/bookings/{id}/reassign-candidates   admins: [{id, name, area}]
+//	POST /v1/bookings/{id}/reassign              admins: any session; the session's HOST: their own
+//	                                             (TeamReassignGuard: same-área rule, Spanish)
+//	GET  /v1/bookings/{id}/reassign-candidates   the same two: [{id, name, area}]
+//
+// Who may pass a session (owner request, 31 Oct 2026: "los de soporte a los de soporte, los
+// mentores a otros mentores, y el administrador de forma general"):
+//   - the owner and the admins: any session not cancelled (the same-área rule below);
+//   - a member: only a session they host NOW, confirmed, not started yet, of Mentoría or
+//     Soporte, and only while their own área is that session's área (teamMemberPassCheck).
+//     The guard proves it and leaves an unexported marker in the request context
+//     (withTeamMemberReassign); ReassignBooking's admin gate accepts exactly that marker
+//     (teamMemberReassignApproved, one thin edit in reassign.go), so the handler without
+//     its guard stays admin-only. teamReassignHost re-checks host and start INSIDE the
+//     transaction (booking.ReassignHostWith's check), closing the race with the guard's read.
+// The notices of a move (who is told, never the person who did it) are in
+// fork_host_notices.go (teamReassignNotices).
 //
 // Same-área rule, derived from the booking's TYPE (fork_team_bookings.go does the same),
 // identical for both áreas:
@@ -41,6 +55,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/calnode/calnode/internal/booking"
 	"github.com/calnode/calnode/internal/mailer"
@@ -122,22 +137,70 @@ func teamFamilyTarget(ctx context.Context, q teamQuerier, templateID, userID str
 // ---- POST /v1/bookings/{id}/reassign: the guard ----------------------------------------
 
 // teamReassignSpanish maps ReassignBooking's English errors to the panel's Spanish.
+// "admin access required" is reachable only when the guard was bypassed (a member always
+// gets a precise answer from teamMemberPassCheck first).
 var teamReassignSpanish = map[string]string{
-	"admin access required":                              "Solo el propietario y los administradores pasan una sesión a otra persona.",
-	"host_id is required":                                "Elige a la persona que atenderá la sesión.",
+	"admin access required":                              teamPassNotYoursMsg,
+	"host_id is required":                                teamPassChooseMsg,
 	"new host not found or archived":                     "Esa persona no existe o está archivada.",
 	"booking not found":                                  "No existe esa reserva.",
 	"the chosen host already has a booking at that time": "Esa persona ya tiene otra sesión a esa hora.",
 	"this booking has been cancelled":                    "Esta reserva está cancelada.",
 }
 
-// TeamReassignGuard wraps POST /v1/bookings/{id}/reassign: the same-área rule BEFORE any
-// write (Spanish 4xx), then the upstream handler with the body restored, whose English
-// errors are answered in Spanish. A success passes through untouched.
+// The Spanish answers of a member's "Pasar a otra persona" (teamMemberPassCheck and the
+// guard). Mirrored in frontend/src/lib/api.ts REASSIGN_ERRORS where the server may answer
+// an English one.
+const (
+	teamPassNotYoursMsg = "Solo puedes pasar a otra persona las sesiones que atiendes tú."
+	teamPassChooseMsg   = "Elige a la persona que atenderá la sesión."
+	teamPassStartedMsg  = "Esta sesión ya empezó o ya pasó: solo se pasan las sesiones que todavía no empiezan."
+	teamPassTypeMsg     = "Solo se pueden pasar a otra persona las sesiones de Mentoría o de Soporte."
+	teamPassSelfMsg     = "Esa sesión ya es tuya: elige a otra persona."
+	teamPassUnpaidMsg   = "Esta reserva todavía no está pagada: no se puede pasar a otra persona."
+)
+
+// teamPassAreaMsg: the member's área is not the session's (e.g. a former mentor, now in
+// soporte, with an old Mentoría session).
+func teamPassAreaMsg(area string) string {
+	name := "Mentoría"
+	if area == areaSoporte {
+		name = "Soporte"
+	}
+	return "Esta sesión es de " + name + " y tú no estás en esa área: pídele a un administrador que la pase."
+}
+
+// teamMemberReassign is the guard's proof that a MEMBER may pass bookingID, their own
+// session, carried to ReassignBooking and teamReassignHost in the request context. The key
+// is unexported: nothing but TeamReassignGuard can set it.
+type teamMemberReassign struct{ bookingID, hostID string }
+
+type teamMemberReassignKey struct{}
+
+func withTeamMemberReassign(ctx context.Context, m teamMemberReassign) context.Context {
+	return context.WithValue(ctx, teamMemberReassignKey{}, m)
+}
+
+func teamMemberReassignFrom(ctx context.Context) (teamMemberReassign, bool) {
+	m, ok := ctx.Value(teamMemberReassignKey{}).(teamMemberReassign)
+	return m, ok
+}
+
+// teamMemberReassignApproved is ReassignBooking's widened gate: true only when the guard
+// approved THIS booking for THIS signed-in member.
+func teamMemberReassignApproved(ctx context.Context, bookingID, actorID string) bool {
+	m, ok := teamMemberReassignFrom(ctx)
+	return ok && bookingID != "" && actorID != "" && m.bookingID == bookingID && m.hostID == actorID
+}
+
+// TeamReassignGuard wraps POST /v1/bookings/{id}/reassign: who may pass it (a member: only
+// their own upcoming session of their área, teamMemberPassCheck) and the same-área rule,
+// BEFORE any write (Spanish 4xx), then the upstream handler with the body restored, whose
+// English errors are answered in Spanish. A success passes through untouched.
 func (h *Handler) TeamReassignGuard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actor, _ := userFromContext(r.Context())
-		if actor.IsAdmin {
+		actor, ok := userFromContext(r.Context())
+		if ok && actor.ID != "" {
 			body, err := readBody(w, r, 1<<10)
 			if err != nil {
 				h.writeError(w, http.StatusBadRequest, "JSON inválido")
@@ -146,9 +209,32 @@ func (h *Handler) TeamReassignGuard(next http.HandlerFunc) http.HandlerFunc {
 			var req struct {
 				HostID string `json:"host_id"`
 			}
+			decoded := decodeBody(body, &req) == nil && req.HostID != ""
+			bookingID := r.PathValue("id")
+			if !actor.IsAdmin {
+				status, msg, err := h.teamMemberPassCheck(r.Context(), bookingID, actor)
+				if err != nil {
+					h.logger.ErrorContext(r.Context(), "reassign guard: member", "error", err)
+					h.writeError(w, http.StatusInternalServerError, "internal error")
+					return
+				}
+				if msg != "" {
+					h.writeError(w, status, msg)
+					return
+				}
+				if !decoded {
+					h.writeError(w, http.StatusBadRequest, teamPassChooseMsg)
+					return
+				}
+				if req.HostID == actor.ID {
+					h.writeError(w, http.StatusBadRequest, teamPassSelfMsg)
+					return
+				}
+				r = r.WithContext(withTeamMemberReassign(r.Context(), teamMemberReassign{bookingID: bookingID, hostID: actor.ID}))
+			}
 			// A body the handler's decoder rejects (or no host_id) gets its own 400.
-			if decodeBody(body, &req) == nil && req.HostID != "" {
-				status, msg, err := h.teamReassignCheck(r.Context(), r.PathValue("id"), req.HostID)
+			if decoded {
+				status, msg, err := h.teamReassignCheck(r.Context(), bookingID, req.HostID)
 				if err != nil {
 					h.logger.ErrorContext(r.Context(), "reassign guard", "error", err)
 					h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -231,6 +317,62 @@ func (h *Handler) teamReassignCheck(ctx context.Context, bookingID, newHostID st
 	return 0, "", nil
 }
 
+// teamMemberPassCheck is whether a MEMBER (not an admin) may pass bookingID - and its
+// candidates list: (status, Spanish message) to refuse, "" to allow. Only a session they
+// host now (others' sessions are not theirs to move), not cancelled, not started, of
+// Mentoría or Soporte (the same-área family), and only while their own área
+// (fork_member_areas) is that session's: mentors pass to mentors, soporte to soporte.
+func (h *Handler) teamMemberPassCheck(ctx context.Context, bookingID string, actor AuthUser) (int, string, error) {
+	var etID, hostID, status, startAt, payment string
+	err := h.db.QueryRowContext(ctx,
+		`SELECT event_type_id, host_id, status, start_at, COALESCE(payment_status, '') FROM bookings WHERE id = ?`, bookingID).
+		Scan(&etID, &hostID, &status, &startAt, &payment)
+	if errors.Is(err, sql.ErrNoRows) {
+		return http.StatusNotFound, "No existe esa reserva.", nil
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	if hostID != actor.ID {
+		return http.StatusForbidden, teamPassNotYoursMsg, nil
+	}
+	if status == "cancelled" {
+		return http.StatusConflict, "Esta reserva está cancelada.", nil
+	}
+	if payment == "pending" {
+		// An unpaid Stripe hold: the client has not paid yet and it may expire on its
+		// own. Neither host would be told (enqueueHostNotice skips pending holds).
+		return http.StatusConflict, teamPassUnpaidMsg, nil
+	}
+	start, err := time.Parse(time.RFC3339Nano, startAt)
+	if err != nil {
+		return 0, "", fmt.Errorf("reassign: start_at %q: %w", startAt, err)
+	}
+	if !start.After(time.Now()) {
+		return http.StatusConflict, teamPassStartedMsg, nil
+	}
+	st, err := loadTeamSettings(ctx, h.db)
+	if err != nil {
+		return 0, "", err
+	}
+	rule, err := teamRuleFor(ctx, h.db, st, etID)
+	if err != nil {
+		return 0, "", err
+	}
+	if rule.area == "" {
+		return http.StatusForbidden, teamPassTypeMsg, nil
+	}
+	var area string
+	err = h.db.QueryRowContext(ctx, `SELECT area FROM fork_member_areas WHERE user_id = ?`, actor.ID).Scan(&area)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", err
+	}
+	if area != rule.area {
+		return http.StatusForbidden, teamPassAreaMsg(rule.area), nil
+	}
+	return 0, "", nil
+}
+
 // ---- The one transaction of a reassign ------------------------------------------------
 
 // teamReassignHost replaces ReassignBooking's call to bookingSvc.ReassignHost. In ONE
@@ -241,9 +383,22 @@ func (h *Handler) teamReassignCheck(ctx context.Context, bookingID, newHostID st
 // EventTypeID already the new one, so the emails and booking.rescheduled carry it) and the
 // new host link ("" when the booking has no room), which the goroutine emails to the new
 // host instead of the attendee link.
+//
+// A member's own pass (the guard's marker in ctx) is re-checked on the row read inside the
+// transaction: still hosted by them and not started yet, else booking.ErrNotFound (the
+// handler's 404, "No existe esa reserva." - only a race reaches it, the guard answered first).
 func (h *Handler) teamReassignHost(ctx context.Context, bookingID, newHostID string) (*booking.Booking, string, error) {
+	var check func(b *booking.Booking) error
+	if m, ok := teamMemberReassignFrom(ctx); ok {
+		check = func(b *booking.Booking) error {
+			if m.bookingID != b.ID || b.HostID != m.hostID || !b.StartAt.After(time.Now()) || b.PaymentStatus == "pending" {
+				return booking.ErrNotFound
+			}
+			return nil
+		}
+	}
 	var hostLink string
-	b, err := h.bookingSvc.ReassignHostWith(ctx, bookingID, newHostID, func(ctx context.Context, tx *sql.Tx, b *booking.Booking) error {
+	b, err := h.bookingSvc.ReassignHostWith(ctx, bookingID, newHostID, check, func(ctx context.Context, tx *sql.Tx, b *booking.Booking) error {
 		// The primary seat follows host_id. A seat the new host already held (a Group
 		// booking) makes way for the primary one: booking_hosts is unique per person.
 		if _, err := tx.ExecContext(ctx,
@@ -468,16 +623,25 @@ type teamCandidateJSON struct {
 	Area string `json:"area"` // their área: "mentoria" | "soporte" | ""
 }
 
-// GetReassignCandidates handles GET /v1/bookings/{id}/reassign-candidates (admins): the
-// active people the same-área rule allows, minus the current host, sorted by name - a bare
-// JSON array. Busy people are not filtered out: the reassign itself answers that.
+// GetReassignCandidates handles GET /v1/bookings/{id}/reassign-candidates (admins, and a
+// member for their own session - teamMemberPassCheck, the same Spanish refusals as the
+// reassign): the active people the same-área rule allows, minus the current host, sorted by
+// name - a bare JSON array. Busy people are not filtered out: the reassign itself answers that.
 func (h *Handler) GetReassignCandidates(w http.ResponseWriter, r *http.Request) {
 	actor, _ := userFromContext(r.Context())
-	if !actor.IsAdmin {
-		h.writeError(w, http.StatusForbidden, "Solo el propietario y los administradores pasan una sesión a otra persona.")
-		return
-	}
 	ctx := r.Context()
+	if !actor.IsAdmin {
+		status, msg, err := h.teamMemberPassCheck(ctx, r.PathValue("id"), actor)
+		if err != nil {
+			h.logger.ErrorContext(ctx, "reassign candidates: member", "error", err)
+			h.writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if msg != "" {
+			h.writeError(w, status, msg)
+			return
+		}
+	}
 	var etID, hostID, status string
 	err := h.db.QueryRowContext(ctx,
 		`SELECT event_type_id, host_id, status FROM bookings WHERE id = ?`, r.PathValue("id")).Scan(&etID, &hostID, &status)

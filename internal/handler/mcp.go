@@ -519,7 +519,7 @@ func (h *Handler) mcpCancelBooking(ctx context.Context, _ *mcp.CallToolRequest, 
 	}
 	out := toBookingJSON(b)
 	out.EventTypeSlug = h.slugForEventTypeID(ctx, b.EventTypeID)
-	go h.cancelSideEffects(*b) // #nosec G118 -- deliberately its own context.Background(); see cancelSideEffects' doc comment
+	go h.cancelSideEffects(*b, userID) // #nosec G118 -- deliberately its own context.Background(); see cancelSideEffects' doc comment
 	return nil, out, nil
 }
 

@@ -33,29 +33,62 @@ const (
 	WhatsAppReminder5m      = "reminder_5m"
 	WhatsAppCancelled       = "cancelled"
 	WhatsAppRescheduled     = "rescheduled"
+	// WhatsAppReassigned is the client's text when the session passes to another person
+	// ("Pasar a otra persona"). It has no event of its own: it travels on booking.rescheduled,
+	// chosen by the Reassignment in the context (fork_reassign.go), so the client's existing
+	// booking.rescheduled webhook and FunnelChat flow carry it unchanged.
+	WhatsAppReassigned = "reassigned"
 
 	// Host moments (fork_host.go): the notices to the person who attends the booking.
 	WhatsAppHostCreated    = "host_created"
 	WhatsAppHostReminder5m = "host_reminder_5m"
 	WhatsAppHostCancelled  = "host_cancelled"
+	WhatsAppHostReassigned = "host_reassigned" // to the NEW host of a passed session
+	WhatsAppHostUnassigned = "host_unassigned" // to the PREVIOUS host of a passed session
 )
 
 // WhatsAppClientMoments are the moments whose text goes to the CLIENT (whatsapp_message).
 var WhatsAppClientMoments = []string{
 	WhatsAppCreated, WhatsAppReminderMorning, WhatsAppReminder1h, WhatsAppReminder5m,
-	WhatsAppCancelled, WhatsAppRescheduled,
+	WhatsAppCancelled, WhatsAppRescheduled, WhatsAppReassigned,
 }
 
 // WhatsAppHostMoments are the moments whose text goes to the HOST (host_whatsapp_message).
-var WhatsAppHostMoments = []string{WhatsAppHostCreated, WhatsAppHostReminder5m, WhatsAppHostCancelled}
+var WhatsAppHostMoments = []string{
+	WhatsAppHostCreated, WhatsAppHostReminder5m, WhatsAppHostCancelled,
+	WhatsAppHostReassigned, WhatsAppHostUnassigned,
+}
 
-// WhatsAppMoments lists every moment, in the order the panel shows them: the client's six,
-// then the host's three. GET/PUT/preview, the inherited texts and the validation walk it.
+// WhatsAppMoments lists every moment, in the order the panel shows them: the client's seven,
+// then the host's five. GET/PUT/preview, the inherited texts and the validation walk it.
 var WhatsAppMoments = append(append([]string{}, WhatsAppClientMoments...), WhatsAppHostMoments...)
 
 // IsHostMoment reports whether m is one of WhatsAppHostMoments.
 func IsHostMoment(m string) bool {
-	return m == WhatsAppHostCreated || m == WhatsAppHostReminder5m || m == WhatsAppHostCancelled
+	switch m {
+	case WhatsAppHostCreated, WhatsAppHostReminder5m, WhatsAppHostCancelled, WhatsAppHostReassigned, WhatsAppHostUnassigned:
+		return true
+	}
+	return false
+}
+
+// IsReassignMoment reports whether m is one of the three texts of "Pasar a otra persona" -
+// the client's (reassigned) and the two hosts' - the only ones {mentor_anterior} fills.
+func IsReassignMoment(m string) bool {
+	return m == WhatsAppReassigned || IsHostReassignMoment(m)
+}
+
+// IsHostReassignMoment reports whether m is one of the two host texts of "Pasar a otra
+// persona" - the only ones {asignado_por} fills (never the client's).
+func IsHostReassignMoment(m string) bool {
+	return m == WhatsAppHostReassigned || m == WhatsAppHostUnassigned
+}
+
+// hostMomentWithoutLink reports whether m is a host text with no session left to enter for
+// its recipient: a cancellation, and a session passed to someone else. {enlace_mentor} is
+// never resolved there, and no /h code nor host room token is minted for it.
+func hostMomentWithoutLink(m string) bool {
+	return m == WhatsAppHostCancelled || m == WhatsAppHostUnassigned
 }
 
 // hostWhatsAppMomentByEvent maps the host notices to their moment. Separate from
@@ -65,6 +98,8 @@ var hostWhatsAppMomentByEvent = map[string]string{
 	EventHostCreated:    WhatsAppHostCreated,
 	EventHostReminder5m: WhatsAppHostReminder5m,
 	EventHostCancelled:  WhatsAppHostCancelled,
+	EventHostReassigned: WhatsAppHostReassigned,
+	EventHostUnassigned: WhatsAppHostUnassigned,
 }
 
 // HostWhatsAppMomentForEvent is the host moment whose text a delivery of event carries, or
@@ -77,11 +112,13 @@ var whatsAppMomentByEvent = map[string]string{
 	EventReminder1h:       WhatsAppReminder1h,
 	EventReminder5m:       WhatsAppReminder5m,
 	"booking.cancelled":   WhatsAppCancelled,
-	"booking.rescheduled": WhatsAppRescheduled, // also a host reassignment (same time, new host)
+	"booking.rescheduled": WhatsAppRescheduled, // a reassignment renders "reassigned" instead (clientMomentFor)
 }
 
 // WhatsAppMomentForEvent is the moment whose text a delivery of event carries, or "" for
-// events that carry none (recording.completed, transcript.ready, notes.ready).
+// events that carry none (recording.completed, transcript.ready, notes.ready). Without a
+// context it cannot tell a reassignment: booking.rescheduled is always "rescheduled" here;
+// the delivery uses clientMomentFor (fork_reassign.go).
 func WhatsAppMomentForEvent(event string) string { return whatsAppMomentByEvent[event] }
 
 // ValidWhatsAppMoment reports whether m is one of WhatsAppMoments.
@@ -129,6 +166,14 @@ var defaultWhatsAppMessages = map[string]string{
 		"📅 Ahora es el {dia}, a las {hora}, con {mentor}.\n" +
 		"Para entrar a la sesión: {enlace}\n" +
 		"Si necesitas cancelar o cambiar la fecha: {cancelar}",
+	// "Pasar a otra persona" (owner, 31 Oct 2026): who attends now, and that nothing else
+	// changed. {mentor} is the NEW host; {mentor_anterior} is not used by default (a client
+	// rarely needs the previous name), but the owner may add it.
+	WhatsAppReassigned: "Hola {nombre} 👋\n" +
+		"Tu sesión de *{tipo}* del {dia}, a las {hora}, ahora la atenderá *{mentor}*.\n" +
+		"La fecha y la hora no cambian.\n" +
+		"Para entrar a la sesión: {enlace}\n" +
+		"Si necesitas cancelar o cambiar la fecha: {cancelar}",
 
 	// Host moments (fork_host.go), after the owner's own wording (2 Oct 2026). The owner
 	// writes the literal headers ("*Nueva Mentoría agendada*" on Mentoría privada) in each
@@ -167,6 +212,34 @@ var defaultWhatsAppMessages = map[string]string{
 		"\n" +
 		"📅 {fecha_mentor}\n" +
 		"Hora de {pais_mentor}",
+	// "Pasar a otra persona" (owner, 31 Oct 2026). To the person who RECEIVES the session: the
+	// client's details as in «Nueva sesión agendada», plus who assigned it and from whom.
+	WhatsAppHostReassigned: "*Te asignaron una sesión: {tipo}*\n" +
+		"*Te la asignó:* {asignado_por}\n" +
+		"*Antes la atendía:* {mentor_anterior}\n" +
+		"\n" +
+		"*Nombre:* {cliente}\n" +
+		"\n" +
+		"*Correo electrónico:* {correo}\n" +
+		"\n" +
+		"*Número:* {telefono}\n" +
+		"\n" +
+		"*Tema a tratar* \"{tema}\"\n" +
+		"\n" +
+		"*FECHA Y HORA:*\n" +
+		"{fecha_mentor}\n" +
+		"Hora de {pais_mentor}",
+	// To the person who attended it before: who has it now and who passed it. {mentor} is
+	// who attends NOW. No {enlace_mentor}: the session is no longer theirs.
+	WhatsAppHostUnassigned: "🔁 *Tu sesión pasó a otra persona: {tipo}*\n" +
+		"*Ahora la atiende:* {mentor}\n" +
+		"*La pasó:* {asignado_por}\n" +
+		"\n" +
+		"*Cliente:* {nombre}\n" +
+		"📅 {fecha_mentor}\n" +
+		"Hora de {pais_mentor}\n" +
+		"\n" +
+		"Ya no tienes que atenderla.",
 }
 
 // DefaultWhatsAppMessage is the built-in text for moment ("" for an unknown moment).
@@ -224,6 +297,10 @@ type WhatsAppValues struct {
 	FechaMentor  string // {fecha_mentor}: "viernes 2 de octubre, 3:30 p. m." in the HOST's zone
 	PaisMentor   string // {pais_mentor}: whose time that is, "Perú 🇵🇪"; never empty
 	EnlaceMentor string // {enlace_mentor}: the HOST's way into the session (a /h short link)
+
+	// "Pasar a otra persona" only (RenderWhatsAppMoment empties them elsewhere).
+	MentorAnterior string // {mentor_anterior}: who attended before the move (reassigned, host_reassigned, host_unassigned)
+	AsignadoPor    string // {asignado_por}: who passed the session (the two host texts only, never the client's)
 }
 
 // lookup resolves a lower-cased marker name. known=false leaves the marker as written.
@@ -245,6 +322,10 @@ func (v WhatsAppValues) lookup(name string) (value string, known bool) {
 		return v.PaisMentor, true
 	case "enlace_mentor":
 		return v.EnlaceMentor, true
+	case "mentor_anterior":
+		return v.MentorAnterior, true
+	case "asignado_por":
+		return v.AsignadoPor, true
 	case "nombre":
 		return v.Nombre, true
 	case "mentor":
@@ -339,7 +420,10 @@ func RenderWhatsApp(tmpl string, v WhatsAppValues) string {
 //   - a client moment never resolves any host value ({cliente}, {pais_cliente},
 //     {nombre_corto}, {correo}, {telefono}, {fecha_mentor}, {pais_mentor}, {enlace_mentor});
 //   - {motivo} resolves only in the two cancellation texts (cancelled, host_cancelled);
-//   - {enlace_mentor} never in host_cancelled: that session will not happen.
+//   - {enlace_mentor} never in host_cancelled nor host_unassigned: that session will not
+//     happen, or is no longer the recipient's;
+//   - {mentor_anterior} only in the three texts of "Pasar a otra persona" (reassigned,
+//     host_reassigned, host_unassigned), {asignado_por} only in the two host ones.
 //
 // Those markers are known, so RenderWhatsApp's rule drops their whole line: a client text
 // that writes {enlace_mentor} loses that line and never carries the host's link.
@@ -354,7 +438,13 @@ func RenderWhatsAppMoment(moment, tmpl string, v WhatsAppValues) string {
 	if !IsCancellationMoment(moment) {
 		v.Motivo = ""
 	}
-	if moment == WhatsAppHostCancelled {
+	if !IsReassignMoment(moment) {
+		v.MentorAnterior = ""
+	}
+	if !IsHostReassignMoment(moment) {
+		v.AsignadoPor = ""
+	}
+	if hostMomentWithoutLink(moment) {
 		v.EnlaceMentor = ""
 	}
 	return RenderWhatsApp(tmpl, v)
@@ -369,16 +459,21 @@ func IsCancellationMoment(moment string) bool {
 // WhatsAppMarkerMisuse returns why tmpl cannot be saved as the text of moment (Spanish, for
 // a 400), or "": a client text may not use {enlace_mentor} (the host's link), a host text
 // may not use the client's {enlace} or {cancelar}, {motivo} belongs only to the two
-// cancellation texts (cancelled, host_cancelled), and the host's cancellation may not use
-// {enlace_mentor} (there is no session left to enter). RenderWhatsAppMoment would drop
-// those lines anyway; this says so when the owner saves, instead of a line that silently
-// disappears. The handler asks it only for texts that CHANGE.
+// cancellation texts (cancelled, host_cancelled), the host's cancellation and the notice of
+// a session passed to someone else may not use {enlace_mentor} (no session left to enter),
+// {mentor_anterior} belongs only to the three texts of "Pasar a otra persona" and
+// {asignado_por} only to its two host texts. RenderWhatsAppMoment would drop those lines
+// anyway; this says so when the owner saves, instead of a line that silently disappears.
+// The handler asks it only for texts that CHANGE.
 func WhatsAppMarkerMisuse(moment, tmpl string) string {
 	// Word for word in frontend/src/lib/host-notices.ts markerMisuse.
 	if IsHostMoment(moment) {
 		if UsesMarker(tmpl, "enlace") || UsesMarker(tmpl, "cancelar") {
-			if moment == WhatsAppHostCancelled { // {enlace_mentor} is refused there too
+			switch moment { // {enlace_mentor} is refused in these two as well
+			case WhatsAppHostCancelled:
 				return "{enlace} y {cancelar} son del cliente; en el aviso de cancelación no hace falta ningún enlace."
+			case WhatsAppHostUnassigned:
+				return "{enlace} y {cancelar} son del cliente; en el aviso de sesión pasada a otra persona no hace falta ningún enlace."
 			}
 			return "En los avisos al anfitrión usa {enlace_mentor}; {enlace} y {cancelar} son del cliente."
 		}
@@ -390,6 +485,15 @@ func WhatsAppMarkerMisuse(moment, tmpl string) string {
 	}
 	if moment == WhatsAppHostCancelled && UsesMarker(tmpl, "enlace_mentor") {
 		return "{enlace_mentor} no sirve en el aviso de cancelación: esa sesión ya no se hará."
+	}
+	if moment == WhatsAppHostUnassigned && UsesMarker(tmpl, "enlace_mentor") {
+		return "{enlace_mentor} no sirve en el aviso de sesión pasada a otra persona: esa sesión ya no es suya."
+	}
+	if !IsReassignMoment(moment) && UsesMarker(tmpl, "mentor_anterior") {
+		return "{mentor_anterior} solo sirve en los mensajes de cambio de mentor."
+	}
+	if !IsHostReassignMoment(moment) && UsesMarker(tmpl, "asignado_por") {
+		return "{asignado_por} solo sirve en los avisos al mentor o soporte cuando se pasa una sesión."
 	}
 	return ""
 }
@@ -482,7 +586,7 @@ func (s *Service) firstTextAnswer(ctx context.Context, bookingID string) string 
 // a moment and some receiving webhook selected the field, so an unconfigured install pays
 // nothing. Called from Enqueue after enrich, before its transaction.
 func (s *Service) enrichWhatsApp(ctx context.Context, event string, bd *enrichedBooking, matching []matchedWebhook) {
-	moment := WhatsAppMomentForEvent(event)
+	moment := clientMomentFor(ctx, event) // booking.rescheduled of a reassignment: "reassigned"
 	if moment == "" || bd.core.ID == "" || !selectsField(matching, FieldWhatsAppMessage) {
 		return
 	}
@@ -502,6 +606,11 @@ func (s *Service) enrichWhatsApp(ctx context.Context, event string, bd *enriched
 	}
 	if moment == WhatsAppCancelled {
 		v.Motivo = bd.core.CancellationReason
+	}
+	if moment == WhatsAppReassigned && UsesMarker(tmpl, "mentor_anterior") {
+		if r, ok := reassignmentFrom(ctx); ok {
+			_, v.MentorAnterior = s.reassignNames(ctx, r)
+		}
 	}
 	// Short links (fork_short_links.go): one new code per marker the text really uses, the
 	// long link when there is nothing to shorten or the code cannot be stored. The payload's
@@ -532,8 +641,10 @@ func (s *Service) enrichForkMessage(ctx context.Context, event string, bd *enric
 // text for the booking's type and moment uses {cancelar}. The handler mints a manage
 // token (additive IssueManageToken, never Rotate) only when this or WantsField(manage_url)
 // says so - a webhook that selected only whatsapp_message still gets a working {cancelar}.
+// The moment is the delivery's (clientMomentFor): the "reassigned" text of a reassignment
+// decides, so the handler must pass the same context it gives Enqueue.
 func (s *Service) WhatsAppNeedsManageURL(ctx context.Context, event, hostID, bookingID string) (bool, error) {
-	moment := WhatsAppMomentForEvent(event)
+	moment := clientMomentFor(ctx, event)
 	if moment == "" || bookingID == "" {
 		return false, nil
 	}

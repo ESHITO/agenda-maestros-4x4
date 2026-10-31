@@ -97,16 +97,18 @@
 	const eventDefs: EventDef[] = $derived([
 		{ key: 'booking.created', label: 'Cita agendada', description: 'confirmación en cuanto se reserva' },
 		{ key: 'booking.cancelled', label: 'Cita cancelada' },
-		{ key: 'booking.rescheduled', label: 'Cita reprogramada' },
+		{ key: 'booking.rescheduled', label: 'Cita reprogramada', description: 'cambio de fecha o de la persona que atiende (cada uno con su propio texto)' },
 		{ key: 'booking.reminder_morning', label: 'Recordatorio de la mañana', description: morningZone
 			? `el día de la cita a las ${morningHour} de ${zoneName(morningZone)}; solo si la cita es más de 1 hora después`
 			: `el mismo día a las ${morningHour}, hora del cliente; solo si la cita es más de 1 hora después` },
 		{ key: 'booking.reminder_1h', label: 'Recordatorio 1 hora antes' },
 		{ key: 'booking.reminder_5m', label: 'Recordatorio 5 minutos antes' },
 		// Fork: to the HOST (the mentor or support person attending), at their own WhatsApp.
-		{ key: 'booking.host_created', label: 'Aviso al anfitrión: nueva sesión', description: 'al mentor o soporte que atiende, en cuanto se agenda o se le pasa una sesión', host: true },
+		{ key: 'booking.host_created', label: 'Aviso al anfitrión: nueva sesión', description: 'al mentor o soporte que atiende, en cuanto se agenda', host: true },
 		{ key: 'booking.host_reminder_5m', label: 'Aviso al anfitrión: faltan 5 minutos', description: 'al mentor o soporte, con su enlace para entrar', host: true },
 		{ key: 'booking.host_cancelled', label: 'Aviso al mentor/soporte: sesión cancelada', description: 'a quien atendía la sesión, cuando se cancela, con el motivo si lo escribieron', host: true },
+		{ key: 'booking.host_reassigned', label: 'Aviso al mentor/soporte: te asignaron una sesión', description: 'a quien recibe una sesión que otra persona le pasa (no si se la asignó él mismo)', host: true },
+		{ key: 'booking.host_unassigned', label: 'Aviso al mentor/soporte: pasaron tu sesión a otra persona', description: 'a quien la atendía, cuando otra persona se la pasa a alguien más (no si la pasó él mismo)', host: true },
 		{ key: 'recording.completed', label: 'Grabación lista' },
 		{ key: 'transcript.ready', label: 'Transcripción lista' },
 		{ key: 'notes.ready', label: 'Notas de la reunión listas' }

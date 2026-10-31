@@ -33,9 +33,12 @@ var whatsAppMomentLabels = map[string]string{
 	webhook.WhatsAppReminder5m:      "5 minutos antes",
 	webhook.WhatsAppCancelled:       "Cancelación",
 	webhook.WhatsAppRescheduled:     "Reprogramación",
+	webhook.WhatsAppReassigned:      "Cambio de mentor",
 	webhook.WhatsAppHostCreated:     "Aviso al anfitrión: nueva sesión",
 	webhook.WhatsAppHostReminder5m:  "Aviso al anfitrión: faltan 5 minutos",
 	webhook.WhatsAppHostCancelled:   "Aviso al anfitrión: sesión cancelada",
+	webhook.WhatsAppHostReassigned:  "Aviso al anfitrión: te asignaron una sesión",
+	webhook.WhatsAppHostUnassigned:  "Aviso al anfitrión: pasaron tu sesión a otra persona",
 }
 
 // whatsAppMessagesBody is the PUT and preview body. A nil field is "not sent": PUT leaves
@@ -47,10 +50,13 @@ type whatsAppMessagesBody struct {
 	Reminder5m      *string `json:"reminder_5m"`
 	Cancelled       *string `json:"cancelled"`
 	Rescheduled     *string `json:"rescheduled"`
+	Reassigned      *string `json:"reassigned"` // "Pasar a otra persona" (webhook/fork_reassign.go)
 	// Host notices (webhook/fork_host.go).
 	HostCreated    *string `json:"host_created"`
 	HostReminder5m *string `json:"host_reminder_5m"`
 	HostCancelled  *string `json:"host_cancelled"`
+	HostReassigned *string `json:"host_reassigned"`
+	HostUnassigned *string `json:"host_unassigned"`
 }
 
 // sent returns the moments present in the body, moment → text.
@@ -63,9 +69,12 @@ func (b whatsAppMessagesBody) sent() map[string]string {
 		webhook.WhatsAppReminder5m:      b.Reminder5m,
 		webhook.WhatsAppCancelled:       b.Cancelled,
 		webhook.WhatsAppRescheduled:     b.Rescheduled,
+		webhook.WhatsAppReassigned:      b.Reassigned,
 		webhook.WhatsAppHostCreated:     b.HostCreated,
 		webhook.WhatsAppHostReminder5m:  b.HostReminder5m,
 		webhook.WhatsAppHostCancelled:   b.HostCancelled,
+		webhook.WhatsAppHostReassigned:  b.HostReassigned,
+		webhook.WhatsAppHostUnassigned:  b.HostUnassigned,
 	} {
 		if p != nil {
 			out[moment] = *p
@@ -74,9 +83,9 @@ func (b whatsAppMessagesBody) sent() map[string]string {
 	return out
 }
 
-// whatsAppMessagesMaxBody: nine texts (the client's six, the host's three) of
+// whatsAppMessagesMaxBody: twelve texts (the client's seven, the host's five) of
 // MaxWhatsAppMessageLen characters, up to four bytes each, plus JSON escaping.
-const whatsAppMessagesMaxBody = 160 << 10
+const whatsAppMessagesMaxBody = 224 << 10
 
 // decodeWhatsAppMessages reads and checks a PUT/preview body; msg != "" is a 400.
 func decodeWhatsAppMessages(w http.ResponseWriter, r *http.Request) (map[string]string, string) {
@@ -176,8 +185,9 @@ func (h *Handler) PutWhatsAppMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 // whatsAppMarkerMisuse refuses a marker outside its audience (webhook.WhatsAppMarkerMisuse:
-// {enlace_mentor} in a client text or in host_cancelled; {enlace} or {cancelar} in a host
-// text; {motivo} outside the two cancellation texts) - only
+// {enlace_mentor} in a client text, in host_cancelled or in host_unassigned; {enlace} or
+// {cancelar} in a host text; {motivo} outside the two cancellation texts; {mentor_anterior}
+// outside the three reassign texts; {asignado_por} outside the two host ones) - only
 // in the texts this PUT CHANGES against what is stored (validate on change, not on
 // mention: the editor sends every box). "" = fine.
 func (h *Handler) whatsAppMarkerMisuse(r *http.Request, etID string, msgs map[string]string) (string, error) {
@@ -213,6 +223,9 @@ const (
 	sampleWhatsAppPhone   = "+51987654321"
 	// sampleShortCodeHost is the preview's /h code (see sampleShortCodeRoom below).
 	sampleShortCodeHost = "ejemplo3"
+	// "Pasar a otra persona": the other person of the move and who did it.
+	sampleWhatsAppOtherHost = "Carlos Ramírez"
+	sampleWhatsAppAssigner  = "Ana Torres"
 )
 
 // sampleHostLink is {enlace_mentor} for the preview, as a delivery would carry it: the /h
@@ -395,6 +408,13 @@ func (h *Handler) PreviewWhatsAppMessages(w http.ResponseWriter, r *http.Request
 		}
 		if webhook.IsCancellationMoment(moment) {
 			v.Motivo = sampleWhatsAppReason // the client's cancellation and the host's
+		}
+		// "Pasar a otra persona": the sample's {mentor} (who attends now) received it from
+		// sampleWhatsAppOtherHost - except in host_unassigned, whose recipient is the one who
+		// HAD it: there {mentor} is the other person and {mentor_anterior} the sample's mentor.
+		v.MentorAnterior, v.AsignadoPor = sampleWhatsAppOtherHost, sampleWhatsAppAssigner
+		if moment == webhook.WhatsAppHostUnassigned {
+			v.Mentor, v.MentorAnterior = sampleWhatsAppOtherHost, mentor
 		}
 		out[moment] = webhook.RenderWhatsAppMoment(moment, tmpl, v)
 	}

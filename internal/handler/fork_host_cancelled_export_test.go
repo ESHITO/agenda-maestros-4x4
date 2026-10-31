@@ -9,3 +9,8 @@ func SetCancelSideEffectsTimeoutForTest(d time.Duration) func() {
 	cancelSideEffectsTimeout = d
 	return func() { cancelSideEffectsTimeout = old }
 }
+
+// HostCancelNoticeForTest exposes hostCancelNoticeFor (fork_host_notices.go).
+func HostCancelNoticeForTest(hostID, actorID string) bool {
+	return hostCancelNoticeFor(hostID, actorID)
+}

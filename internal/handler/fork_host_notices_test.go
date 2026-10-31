@@ -1,8 +1,9 @@
 package handler_test
 
 // Fork (Agenda Maestros 4x4): the WhatsApp notices to the HOST, end to end - who gets
-// booking.host_created (fork_host_notices.go: creation and "Pasar a otra persona") and the
-// host_5m job (webhook_reminders.go). The member number API, the guard and the texts API are
+// booking.host_created (fork_host_notices.go: creation), the two notices of "Pasar a otra
+// persona" (host_reassigned / host_unassigned; the actor rule is in
+// fork_reassign_member_test.go) and the host_5m job (webhook_reminders.go). The member number API, the guard and the texts API are
 // in fork_member_whatsapp_test.go; /h/{code} in fork_host_link_test.go.
 
 import (
@@ -94,8 +95,10 @@ func TestHostNotice_noNumberNoDelivery(t *testing.T) {
 	}
 }
 
-// "Pasar a otra persona": the NEW host gets booking.host_created on their number.
-func TestHostNotice_reassignNotifiesTheNewHost(t *testing.T) {
+// "Pasar a otra persona" by the owner: the NEW host gets booking.host_reassigned on their
+// number, in their zone, saying who assigned it and from whom; the PREVIOUS host gets
+// booking.host_unassigned in THEIR zone; nobody gets booking.host_created any more.
+func TestHostNotice_reassignNotifiesTheNewAndThePreviousHost(t *testing.T) {
 	h, database, ownerKey, ownerID := setupWorkspaceWithDB(t)
 	mustExec(t, database, `INSERT INTO users (id,email,name,iana_timezone,is_admin) VALUES ('u2','h2@example.com','Madrid','Europe/Madrid',0)`)
 	mustExec(t, database, `INSERT INTO users (id,email,name,iana_timezone,is_admin) VALUES ('u3','h3@example.com','Lima','America/Lima',0)`)
@@ -106,20 +109,43 @@ func TestHostNotice_reassignNotifiesTheNewHost(t *testing.T) {
 		VALUES ('b1','et1','u2',?,?,'confirmed')`, start.Format(time.RFC3339), start.Add(30*time.Minute).Format(time.RFC3339))
 	mustExec(t, database, `INSERT INTO booking_attendees (id,booking_id,name,email,iana_timezone,is_organizer)
 		VALUES ('a1','b1','Alice Smith','alice@example.com','America/Bogota',1)`)
-	hostHook := seedReminderWebhook(t, database, ownerID, webhook.EventHostCreated, []string{"id", "host_id", "host_whatsapp", "host_whatsapp_message"})
+	createdHook := seedReminderWebhook(t, database, ownerID, webhook.EventHostCreated, []string{"id", "host_id", "host_whatsapp", "host_whatsapp_message"})
+	newHook := seedReminderWebhook(t, database, ownerID, webhook.EventHostReassigned, []string{"id", "host_id", "host_whatsapp", "host_whatsapp_message"})
+	prevHook := seedReminderWebhook(t, database, ownerID, webhook.EventHostUnassigned, []string{"id", "host_id", "host_whatsapp", "host_whatsapp_message"})
+	doneHook := seedReminderWebhook(t, database, ownerID, "booking.rescheduled", []string{"id"})
 
 	req := authReq(http.MethodPost, "/v1/bookings/b1/reassign", `{"host_id":"u3"}`, ownerKey)
 	req.SetPathValue("id", "b1")
 	rec := httptest.NewRecorder()
 	h.RequireAuth(h.ReassignBooking)(rec, req)
 	mustStatus(t, rec, http.StatusOK, "reassign")
+	waitDeliveries(t, database, doneHook, 1)
 
-	data, _ := waitDeliveries(t, database, hostHook, 1)[0]["data"].(map[string]any)
+	data, _ := waitDeliveries(t, database, newHook, 1)[0]["data"].(map[string]any)
 	if data["host_id"] != "u3" || data["host_whatsapp"] != "51987333444" {
 		t.Errorf("reassign notice = %v; want the new host u3 and their number", data)
 	}
-	if msg, _ := data["host_whatsapp_message"].(string); !strings.Contains(msg, "Alice Smith (Colombia 🇨🇴)") || !strings.Contains(msg, "Hora de Perú 🇵🇪") {
-		t.Errorf("host_whatsapp_message = %q", msg)
+	ownerName := scalarOf(t, database, `SELECT name FROM users WHERE id = ?`, ownerID)
+	msg, _ := data["host_whatsapp_message"].(string)
+	for _, want := range []string{"*Te asignaron una sesión: Intro*", "*Te la asignó:* " + ownerName, "*Antes la atendía:* Madrid",
+		"Alice Smith (Colombia 🇨🇴)", "Hora de Perú 🇵🇪"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("host_reassigned lacks %q:\n%s", want, msg)
+		}
+	}
+	prev, _ := waitDeliveries(t, database, prevHook, 1)[0]["data"].(map[string]any)
+	if prev["host_id"] != "u2" || prev["host_whatsapp"] != "34612345678" {
+		t.Errorf("unassign notice = %v; want the previous host u2 and their number", prev)
+	}
+	msg, _ = prev["host_whatsapp_message"].(string)
+	for _, want := range []string{"*Tu sesión pasó a otra persona: Intro*", "*Ahora la atiende:* Lima", "*La pasó:* " + ownerName,
+		"Hora de España 🇪🇸 (Madrid)", "Ya no tienes que atenderla."} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("host_unassigned lacks %q:\n%s", want, msg)
+		}
+	}
+	if n := len(deliveryPayloads(t, database, createdHook)); n != 0 {
+		t.Errorf("booking.host_created on a reassign = %d; want 0 (it has its own notice now)", n)
 	}
 }
 
@@ -138,7 +164,8 @@ func TestHostNotice_reassignOfAnUnpaidHoldSendsNothing(t *testing.T) {
 		VALUES ('b1','et1','u2',?,?,'confirmed','pending')`, start.Format(time.RFC3339), start.Add(30*time.Minute).Format(time.RFC3339))
 	mustExec(t, database, `INSERT INTO booking_attendees (id,booking_id,name,email,iana_timezone,is_organizer)
 		VALUES ('a1','b1','Alice Smith','alice@example.com','America/Bogota',1)`)
-	hostHook := seedReminderWebhook(t, database, ownerID, webhook.EventHostCreated, []string{"id", "host_id", "host_whatsapp", "host_whatsapp_message"})
+	newHook := seedReminderWebhook(t, database, ownerID, webhook.EventHostReassigned, []string{"id", "host_id", "host_whatsapp", "host_whatsapp_message"})
+	prevHook := seedReminderWebhook(t, database, ownerID, webhook.EventHostUnassigned, []string{"id", "host_id", "host_whatsapp", "host_whatsapp_message"})
 	doneHook := seedReminderWebhook(t, database, ownerID, "booking.rescheduled", []string{"id"})
 
 	req := authReq(http.MethodPost, "/v1/bookings/b1/reassign", `{"host_id":"u3"}`, ownerKey)
@@ -148,7 +175,7 @@ func TestHostNotice_reassignOfAnUnpaidHoldSendsNothing(t *testing.T) {
 	mustStatus(t, rec, http.StatusOK, "reassign")
 
 	waitDeliveries(t, database, doneHook, 1)
-	if n := len(deliveryPayloads(t, database, hostHook)); n != 0 {
+	if n := len(deliveryPayloads(t, database, newHook)) + len(deliveryPayloads(t, database, prevHook)); n != 0 {
 		t.Errorf("host notices for an unpaid hold = %d; want 0", n)
 	}
 }

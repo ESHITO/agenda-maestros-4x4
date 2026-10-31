@@ -425,5 +425,5 @@ func (h *Handler) CancelByToken(w http.ResponseWriter, r *http.Request) {
 
 	// Same multi-host fan-out as the admin cancel path (Group bookings remove the
 	// event from every assigned host's calendar and notify each).
-	go h.cancelSideEffects(*b) // #nosec G118 -- deliberately its own context.Background(); see cancelSideEffects' doc comment
+	go h.cancelSideEffects(*b, "") // #nosec G118 -- deliberately its own context.Background(); see cancelSideEffects' doc comment
 }

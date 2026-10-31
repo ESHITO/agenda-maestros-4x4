@@ -89,8 +89,11 @@
 	let resolveBookings = $state<UpcomingBooking[]>([]);
 	let resolveChoice = $state<Record<string, string>>({});
 	let resolveCandidates = $state<Record<string, ReassignCandidate[] | 'loading' | 'error'>>({});
-	// Sent as typed (or ''): it reaches the client in the e-mail and the WhatsApp {motivo}.
+	// Sent as typed: it reaches the client in the e-mail and the WhatsApp {motivo}. Required to
+	// cancel (owner, 31 Oct 2026: the client is always told why), at least 3 letters - the same
+	// rule as Reservas' «Cancelar reunión» and the manage page.
 	let resolveReason = $state('');
+	const resolveReasonOk = $derived(resolveReason.trim().length >= 3);
 	let resolveBusy = $state(false);
 	let resolveError = $state('');
 
@@ -524,6 +527,7 @@
 	}
 
 	async function cancelOne(bookingId: string) {
+		if (!resolveReasonOk) return;
 		resolveBusy = true; resolveError = '';
 		try {
 			await api.post(`/v1/bookings/${bookingId}/cancel`, { reason: resolveReason.trim() });
@@ -534,6 +538,7 @@
 	}
 
 	async function cancelAllRemaining() {
+		if (!resolveReasonOk) return;
 		resolveBusy = true; resolveError = '';
 		try {
 			for (const b of [...resolveBookings]) {
@@ -946,7 +951,7 @@
 								{resolveChoice[b.id] ? `Pasar a ${cands.find((t) => t.id === resolveChoice[b.id])?.name ?? 'otra persona'}` : 'Pasar a otra persona'}
 							</Button>
 						{/if}
-						<Button size="sm" variant="ghost" class="h-8 text-destructive hover:text-destructive" disabled={resolveBusy} onclick={() => cancelOne(b.id)}>
+						<Button size="sm" variant="ghost" class="h-8 text-destructive hover:text-destructive" disabled={resolveBusy || !resolveReasonOk} onclick={() => cancelOne(b.id)}>
 							Cancelar reunión
 						</Button>
 					</div>
@@ -955,12 +960,23 @@
 		</div>
 
 		<div class="space-y-1.5">
-			<Label for="resolve-reason">Motivo si cancelas <span class="font-normal text-muted-foreground">(opcional — el cliente lo verá en el aviso)</span></Label>
-			<Textarea id="resolve-reason" bind:value={resolveReason} rows={2} maxlength={300} placeholder="Por ejemplo: la persona que te atendía ya no está disponible" class="text-base sm:text-sm" />
+			<Label for="resolve-reason">Motivo si cancelas <span class="font-normal text-muted-foreground">(obligatorio para cancelar: el cliente lo verá en el aviso de WhatsApp y en el correo)</span></Label>
+			<Textarea
+				id="resolve-reason"
+				bind:value={resolveReason}
+				rows={2}
+				maxlength={300}
+				aria-describedby={resolveReasonOk ? undefined : 'resolve-reason-hint'}
+				placeholder="Por ejemplo: la persona que te atendía ya no está disponible"
+				class="text-base sm:text-sm"
+			/>
+			{#if !resolveReasonOk}
+				<p id="resolve-reason-hint" class="text-xs text-muted-foreground">Para cancelar, escribe el motivo (al menos 3 letras). Pasar a otra persona no lo necesita.</p>
+			{/if}
 		</div>
 
 		<Dialog.Footer class="mt-2 gap-2 sm:justify-between">
-			<Button variant="ghost" class="text-destructive hover:text-destructive" disabled={resolveBusy} onclick={cancelAllRemaining}>
+			<Button variant="ghost" class="text-destructive hover:text-destructive" disabled={resolveBusy || !resolveReasonOk} onclick={cancelAllRemaining}>
 				Cancelar todas las pendientes
 			</Button>
 			<Button variant="outline" disabled={resolveBusy} onclick={() => { resolveOpen = false; resolveMember = null; }}>

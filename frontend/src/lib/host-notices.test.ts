@@ -8,6 +8,7 @@ import {
 	isHostEvent,
 	isHostMoment,
 	markerMisuse,
+	missingReasonWarning,
 	mixesHostEvents,
 	usesMarker
 } from './host-notices';
@@ -89,6 +90,36 @@ describe('markerMisuse mirrors webhook.WhatsAppMarkerMisuse', () => {
 		}
 	});
 
+	it('"Pasar a otra persona": {mentor_anterior} in its three texts, {asignado_por} in its two host ones', () => {
+		expect(CLIENT_MOMENTS).toContain('reassigned');
+		expect(HOST_MOMENTS).toEqual(['host_created', 'host_reminder_5m', 'host_cancelled', 'host_reassigned', 'host_unassigned']);
+		expect(HOST_EVENTS).toContain('booking.host_reassigned');
+		expect(HOST_EVENTS).toContain('booking.host_unassigned');
+		expect(mixesHostEvents(['booking.host_created', 'booking.host_cancelled', 'booking.host_reassigned', 'booking.host_unassigned'])).toBe(false);
+		expect(mixesHostEvents(['booking.rescheduled', 'booking.host_reassigned'])).toBe(true);
+		const anterior = '{mentor_anterior} solo sirve en los mensajes de cambio de mentor.';
+		const asignado = '{asignado_por} solo sirve en los avisos al mentor o soporte cuando se pasa una sesión.';
+		expect(markerMisuse('reassigned', 'Ahora: {mentor}; antes {mentor_anterior}. {enlace} {cancelar}')).toBe('');
+		expect(markerMisuse('host_reassigned', '{asignado_por} {mentor_anterior} {enlace_mentor} {cliente}')).toBe('');
+		expect(markerMisuse('host_unassigned', '{asignado_por} {mentor_anterior} {mentor} {nombre} {fecha_mentor}')).toBe('');
+		expect(markerMisuse('host_unassigned', 'Entra: {enlace_mentor}')).toBe(
+			'{enlace_mentor} no sirve en el aviso de sesión pasada a otra persona: esa sesión ya no es suya.'
+		);
+		expect(markerMisuse('host_unassigned', 'Cliente: {cancelar} {enlace_mentor}')).toBe(
+			'{enlace} y {cancelar} son del cliente; en el aviso de sesión pasada a otra persona no hace falta ningún enlace.'
+		);
+		expect(markerMisuse('host_reassigned', 'Entra: {enlace}')).toBe('En los avisos al anfitrión usa {enlace_mentor}; {enlace} y {cancelar} son del cliente.');
+		expect(markerMisuse('reassigned', 'Entra: {enlace_mentor}')).toBe('{enlace_mentor} solo sirve en los avisos al anfitrión.');
+		expect(markerMisuse('reassigned', 'Lo pasó {asignado_por}')).toBe(asignado);
+		expect(markerMisuse('host_reassigned', 'Motivo: {motivo}')).toBe('{motivo} solo sirve en los mensajes de cancelación.');
+		expect(markerMisuse('rescheduled', 'Antes: {mentor_anterior}')).toBe(anterior);
+		expect(markerMisuse('host_created', '{ Mentor_Anterior }')).toBe(anterior);
+		expect(markerMisuse('host_cancelled', '{asignado_por}')).toBe(asignado);
+		expect(markerMisuse('created', '{asignado_por}')).toBe(asignado);
+		expect(HOST_MARKERS.find((m) => m.key === '{enlace_mentor}')?.moments).toEqual(['host_created', 'host_reminder_5m', 'host_reassigned']);
+		expect(CLIENT_MARKERS.find((m) => m.key === '{asignado_por}')).toBeUndefined();
+	});
+
 	it('the host chips offer {fecha_mentor} and {motivo}, not {fecha}/{dia}/{hora} nor the client links', () => {
 		const keys = HOST_MARKERS.map((m) => m.key);
 		expect(keys).toContain('{fecha_mentor}');
@@ -96,5 +127,20 @@ describe('markerMisuse mirrors webhook.WhatsAppMarkerMisuse', () => {
 		expect(keys).toContain('{motivo}');
 		expect(HOST_MARKERS.find((m) => m.key === '{motivo}')?.moments).toEqual(['host_cancelled']);
 		for (const k of ['{fecha}', '{dia}', '{hora}', '{enlace}', '{cancelar}']) expect(keys).not.toContain(k);
+	});
+});
+
+describe('missingReasonWarning: an own cancellation text without {motivo}', () => {
+	it('warns only on the two cancellation texts, only when the own text lacks {motivo}', () => {
+		expect(missingReasonWarning('cancelled', 'Hola {nombre}, tu sesión se canceló.')).toBe(
+			'Este texto no incluye {motivo}: el cliente no verá por qué se canceló la sesión.'
+		);
+		expect(missingReasonWarning('host_cancelled', 'Se canceló la sesión de {cliente}.')).toBe(
+			'Este texto no incluye {motivo}: quien atiende no verá por qué se canceló la sesión.'
+		);
+		expect(missingReasonWarning('cancelled', 'Motivo: { Motivo }')).toBe('');
+		expect(missingReasonWarning('cancelled', '   ')).toBe(''); // the default text has it
+		expect(missingReasonWarning('created', 'Hola {nombre}')).toBe('');
+		expect(missingReasonWarning('reassigned', 'Ahora te atiende {mentor}')).toBe('');
 	});
 });

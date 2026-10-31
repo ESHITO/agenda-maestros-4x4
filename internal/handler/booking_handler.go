@@ -1681,7 +1681,7 @@ func (h *Handler) CancelBooking(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, http.StatusOK, toBookingJSON(b))
 
 	// Cancel calendar events and send cancellation emails in the background.
-	go h.cancelSideEffects(*b) // #nosec G118 -- deliberately its own context.Background(); see cancelSideEffects' doc comment
+	go h.cancelSideEffects(*b, user.ID) // #nosec G118 -- deliberately its own context.Background(); see cancelSideEffects' doc comment
 }
 
 // cancelSideEffects removes every assigned host's calendar event, notifies each
@@ -1689,7 +1689,10 @@ func (h *Handler) CancelBooking(w http.ResponseWriter, r *http.Request) {
 // in its own context so it can be launched in a goroutine after the response is
 // written. Shared by the admin (CancelBooking) and manage-link (CancelByToken)
 // cancel paths so both fan out across all hosts (Group bookings).
-func (h *Handler) cancelSideEffects(b booking.Booking) {
+//
+// Fork: actorID is the signed-in person who cancelled ("" for the client's /manage page
+// and the local MCP operator); the host's WhatsApp notice skips them (hostCancelNoticeFor).
+func (h *Handler) cancelSideEffects(b booking.Booking, actorID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), cancelSideEffectsTimeout)
 	defer cancel()
 	// Fork: drop the pending reminder webhooks first, before anything below can return
@@ -1791,7 +1794,9 @@ func (h *Handler) cancelSideEffects(b booking.Booking) {
 	if payStatus != "" && b.PaymentStatus != "pending" {
 		hb.PaymentStatus, hb.AmountPaidCents, hb.AmountPaidCurrency = payStatus, payAmt, payCur
 	}
-	h.enqueueHostNotice(tctx, webhook.EventHostCancelled, &hb)
+	if hostCancelNoticeFor(hb.HostID, actorID) {
+		h.enqueueHostNotice(tctx, webhook.EventHostCancelled, &hb)
+	}
 	if h.webhookSvc != nil {
 		if err := h.webhookSvc.Enqueue(tctx, "booking.cancelled", webhook.BookingPayload{
 			ID:                 b.ID,

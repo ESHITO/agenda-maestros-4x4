@@ -205,8 +205,16 @@ func TestSlots_madridFirstDayKeepsTheLimaEveningSlot(t *testing.T) {
 	if !has(wed2030) {
 		t.Errorf("Madrid %s: missing %s (Lima Wed 20:30); got %v", ymdOf(thu), wed2030, got)
 	}
-	if has(thu1700) {
+	// Lima Thu 17:00 is Friday 00:00 in Madrid only in Madrid's summer (UTC+2); in winter
+	// it is Thursday 23:00 and legitimately belongs to the day asked for.
+	if t1700, _ := time.Parse(time.RFC3339, thu1700); t1700.In(madrid).Day() != thu.Day() && has(thu1700) {
 		t.Errorf("Madrid %s: includes %s (Lima Thu 17:00 = Madrid Friday); got %v", ymdOf(thu), thu1700, got)
+	}
+	// Whatever the season, every start returned is on the Madrid day asked for.
+	for _, g := range got {
+		if s, err := time.Parse(time.RFC3339, g); err == nil && ymdOf(s.In(madrid)) != ymdOf(thu) {
+			t.Errorf("Madrid %s: includes %s, which is %s in Madrid", ymdOf(thu), g, s.In(madrid).Format("Mon 2006-01-02 15:04"))
+		}
 	}
 }
 

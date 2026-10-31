@@ -5,6 +5,7 @@
 		api,
 		teamApi,
 		reassignErrorText,
+		cancelErrorText,
 		isTeamCopy,
 		AREA_LABELS,
 		type Attendance,
@@ -358,27 +359,34 @@
 	let confirmOpen = $state(false);
 	let pendingCancelId = $state<string | null>(null);
 	let pendingCancelName = $state('');
-	// Optional, and sent as typed: it reaches the client in the cancellation e-mail and in
-	// the WhatsApp {motivo}. Empty sends "" - that line is then dropped from the message
-	// (it used to send the English "cancelled by admin" to Spanish-speaking clients).
+	// Their own session: the person who attends is the one cancelling, and nobody is told
+	// about their own action (fork_host_notices.go hostCancelNoticeFor) - only the client.
+	let pendingCancelMine = $state(false);
+	// Required here (owner, 31 Oct 2026: the client must be told WHY), sent as typed: it
+	// reaches the client in the cancellation e-mail and in the WhatsApp {motivo}, and the
+	// person who attends in theirs. At least 3 letters, as on the manage page. The API and
+	// MCP keep it optional (upstream's contract).
 	let cancelReason = $state('');
+	const CANCEL_REASON_MIN = 3;
+	const cancelReasonOk = $derived(cancelReason.trim().length >= CANCEL_REASON_MIN);
 
 	function requestCancel(b: Booking) {
 		pendingCancelId = b.id;
 		pendingCancelName = b.attendees?.[0]?.name ?? '';
+		pendingCancelMine = !!$currentUser && b.host_id === $currentUser.id;
 		cancelReason = '';
 		confirmOpen = true;
 	}
 
 	async function cancel() {
 		const id = pendingCancelId;
-		if (!id) return;
+		if (!id || !cancelReasonOk) return;
 		try {
 			await api.post(`/v1/bookings/${id}/cancel`, { reason: cancelReason.trim() });
-			toast.success('Reunión cancelada. Los avisos pendientes se detuvieron.');
+			toast.success('Reunión cancelada. Se avisó con el motivo y los avisos pendientes se detuvieron.');
 			await load();
-		} catch (e: any) {
-			error = e.message;
+		} catch (e: unknown) {
+			toast.error(cancelErrorText(e));
 		} finally {
 			confirmOpen = false;
 			pendingCancelId = null;
@@ -388,6 +396,12 @@
 	// A confirmed meeting that has not started yet: the only kind worth cancelling.
 	function cancellable(b: Booking) {
 		return b.status === 'confirmed' && new Date(b.start_at).getTime() > Date.now();
+	}
+
+	// Who may cancel it from here: the owner and admins any; anyone else only the sessions
+	// they attend (the server's Cancel is keyed on host_id - a Group seat would 404).
+	function canCancel(b: Booking) {
+		return cancellable(b) && (canSeeAll || (!!$currentUser && b.host_id === $currentUser.id));
 	}
 
 	// ── Fork: the four WhatsApp notices of each booking (GET /v1/bookings "whatsapp") ──
@@ -427,7 +441,8 @@
 		return base;
 	}
 
-	// ── Fork: "Pasar a otra persona" (owner and admins) ──
+	// ── Fork: "Pasar a otra persona" (owner and admins: any session; a mentor or support
+	// person: the ones they attend - the server decides the área, fork_team_supervision.go) ──
 	// One Dialog: the candidates of the booking's área (reassign-candidates), what will
 	// happen, and one button. No stacked ConfirmDialog (it cannot show busy nor stay open).
 	let passOpen = $state(false);
@@ -435,6 +450,9 @@
 	let passCandidates = $state<ReassignCandidate[]>([]);
 	let passLoading = $state(false);
 	let passLoadError = $state('');
+	// «Reintentar» only for a network failure or a 5xx: a 4xx is the server's Spanish refusal
+	// (another área, already started...), which trying again cannot change.
+	let passLoadRetry = $state(false);
 	let passChoice = $state('');
 	let passBusy = $state(false);
 	let passError = $state('');
@@ -447,13 +465,17 @@
 		if (!passBooking) return;
 		passLoading = true;
 		passLoadError = '';
+		passLoadRetry = false;
 		try {
 			const id = passBooking.id;
 			const list = await teamApi.reassignCandidates(id);
 			if (passBooking?.id !== id) return;
 			passCandidates = list;
 		} catch (e: any) {
-			passLoadError = e?.message || 'No se pudo cargar la lista de personas.';
+			// The server explains a refusal in Spanish (e.g. a session of another área).
+			const status = typeof e?.status === 'number' ? e.status : 0;
+			passLoadRetry = status === 0 || status >= 500;
+			passLoadError = e?.message && !passLoadRetry ? reassignErrorText(e) : 'No se pudo cargar la lista de personas.';
 		} finally {
 			passLoading = false;
 		}
@@ -474,7 +496,9 @@
 		passError = '';
 		try {
 			await teamApi.reassign(passBooking.id, passChosen.id);
-			toast.success(`La reunión ahora la atiende ${passChosen.name}. Se avisó al cliente.`);
+			// Nobody is told about their own action (fork_host_notices.go teamReassignNotices).
+			const toThem = passChosen.id !== $currentUser?.id ? ` y a ${passChosen.name}` : '';
+			toast.success(`La reunión ahora la atiende ${passChosen.name}. Se avisó al cliente${toThem}.`);
 			passOpen = false;
 			await load();
 		} catch (e) {
@@ -484,10 +508,17 @@
 		}
 	}
 
-	// Pass only a confirmed session that has not started (the same rule as cancelling).
+	// Pass only a confirmed session that has not started (the same rule as cancelling): the
+	// owner and admins any; everyone else only the ones they attend, of THEIR área (a Mentoría
+	// or Soporte session while they are in that área) and already paid - the same checks as
+	// the server's teamMemberPassCheck, so a member never gets a button that can only fail.
 	function passable(b: Booking) {
-		return canSeeAll && cancellable(b);
+		if (!cancellable(b)) return false;
+		if (canSeeAll) return true;
+		const me = $currentUser;
+		return !!me && b.host_id === me.id && !!b.area && b.area === me.area && b.payment_status !== 'pending';
 	}
+	const passIsMine = $derived(!!passBooking && !!$currentUser && passBooking.host_id === $currentUser.id);
 
 	// Reprogramar: the server lets only the primary host move a session (PATCH .../reschedule
 	// 404s for anyone else), and only upcoming ones make sense.
@@ -977,7 +1008,7 @@
 							<!-- The actions, with their existing rules: only the person who attends
 							     moves their own upcoming session; pass and cancel only a confirmed one
 							     that has not started. -->
-							{#if b.status === 'confirmed' && (reschedulingId === b.id || reschedulable(b) || passable(b) || cancellable(b))}
+							{#if b.status === 'confirmed' && (reschedulingId === b.id || reschedulable(b) || passable(b) || canCancel(b))}
 								<div class="flex flex-wrap gap-2 border-t pt-4">
 									{#if reschedulingId === b.id}
 										<Button variant="outline" size="sm" onclick={cancelReschedule}>
@@ -995,7 +1026,7 @@
 												Pasar a otra persona
 											</Button>
 										{/if}
-										{#if cancellable(b)}
+										{#if canCancel(b)}
 											<Button
 												variant="outline"
 												size="sm"
@@ -1102,8 +1133,10 @@
 				<p class="text-sm text-muted-foreground">Cargando personas…</p>
 			{:else if passLoadError}
 				<div class="flex flex-col gap-2 rounded-md bg-destructive/10 px-3 py-2 sm:flex-row sm:items-center sm:justify-between" role="alert">
-					<p class="text-sm text-destructive">No se pudo cargar la lista de personas.</p>
-					<Button variant="outline" size="sm" onclick={loadPassCandidates}>Reintentar</Button>
+					<p class="text-sm text-destructive">{passLoadError}</p>
+					{#if passLoadRetry}
+						<Button variant="outline" size="sm" onclick={loadPassCandidates}>Reintentar</Button>
+					{/if}
 				</div>
 			{:else if passCandidates.length === 0}
 				<p class="text-sm text-muted-foreground">No hay otra persona del área disponible. Puedes cancelar la reunión en su lugar.</p>
@@ -1126,9 +1159,17 @@
 				<p class="text-sm text-muted-foreground">
 					La fecha y la hora no cambian y la reunión pasa a la agenda de esa persona.
 					{#if passHasWhatsApp}
-						Se avisará al cliente por correo (si está configurado) y por WhatsApp, si tu webhook incluye los cambios de horario.
+						Se avisará al cliente por WhatsApp y por correo de que ahora lo atiende la persona que elijas.
+						{#if canSeeAll}
+							<span class="block pt-1 text-xs">El WhatsApp al cliente sale si el webhook de «Cita reprogramada» incluye el mensaje.</span>
+						{/if}
 					{:else}
 						Se avisará al cliente por correo, si está configurado.
+					{/if}
+					{#if passIsMine}
+						La persona que elijas recibirá un aviso por WhatsApp (si tiene su número) de que le pasaste la sesión.
+					{:else}
+						Se avisa por WhatsApp a quien la recibe y a quien la atendía (si tienen su número), nunca a ti por un cambio que haces tú.
 					{/if}
 				</p>
 			{/if}
@@ -1149,14 +1190,30 @@
 <ConfirmDialog
 	bind:open={confirmOpen}
 	title={pendingCancelName ? `¿Cancelar la reunión con ${pendingCancelName}?` : '¿Cancelar esta reunión?'}
-	description="Se avisará al cliente y también a quien atiende la sesión, si tiene WhatsApp, y el horario quedará libre. Los recordatorios de WhatsApp pendientes se detienen. Esta acción no se puede deshacer."
+	description={pendingCancelMine
+		? 'Se avisará al cliente con el motivo y el horario quedará libre. Los recordatorios de WhatsApp pendientes se detienen. Esta acción no se puede deshacer.'
+		: 'Se avisará al cliente y también a quien atiende la sesión, si tiene WhatsApp, y el horario quedará libre. Los recordatorios de WhatsApp pendientes se detienen. Esta acción no se puede deshacer.'}
 	confirmText="Cancelar reunión"
 	cancelText="Mantener reunión"
 	destructive
+	confirmDisabled={!cancelReasonOk}
 	onConfirm={cancel}
 >
 	<div class="space-y-1.5">
-		<Label for="cancel-reason">Motivo <span class="font-normal text-muted-foreground">(opcional — el cliente y quien atiende lo verán en el aviso de cancelación)</span></Label>
-		<Textarea id="cancel-reason" bind:value={cancelReason} rows={3} maxlength={300} placeholder="Por ejemplo: el mentor tuvo un imprevisto" class="text-base sm:text-sm" />
+		<Label for="cancel-reason">Motivo <span class="font-normal text-muted-foreground">({pendingCancelMine ? 'obligatorio: el cliente lo verá en el aviso de WhatsApp y en el correo' : 'obligatorio: el cliente y quien atiende lo verán en el aviso de WhatsApp y en el correo'})</span></Label>
+		<Textarea
+			id="cancel-reason"
+			bind:value={cancelReason}
+			rows={3}
+			maxlength={300}
+			required
+			aria-required="true"
+			aria-describedby={cancelReasonOk ? undefined : 'cancel-reason-hint'}
+			placeholder="Por ejemplo: el mentor tuvo un imprevisto"
+			class="text-base sm:text-sm"
+		/>
+		{#if !cancelReasonOk}
+			<p id="cancel-reason-hint" class="text-xs text-muted-foreground">Escribe el motivo (al menos 3 letras).</p>
+		{/if}
 	</div>
 </ConfirmDialog>

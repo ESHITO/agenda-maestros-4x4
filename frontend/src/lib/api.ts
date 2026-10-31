@@ -287,10 +287,14 @@ export type WhatsAppMoment =
 	| 'reminder_5m'
 	| 'cancelled'
 	| 'rescheduled'
-	// The three notices to the HOST (fork_host.go, lib/host-notices.ts).
+	// "Pasar a otra persona": the client's text, sent on booking.rescheduled (fork_reassign.go).
+	| 'reassigned'
+	// The five notices to the HOST (fork_host.go, lib/host-notices.ts).
 	| 'host_created'
 	| 'host_reminder_5m'
-	| 'host_cancelled';
+	| 'host_cancelled'
+	| 'host_reassigned'
+	| 'host_unassigned';
 
 /** GET/PUT /v1/event-types/{slug}/whatsapp-messages: saved texts ("" = default) + defaults. */
 export type WhatsAppMessages = Record<WhatsAppMoment, string> & {
@@ -764,8 +768,21 @@ const REASSIGN_ERRORS: Record<string, string> = {
 	'this booking has been cancelled': 'Esta reunión ya fue cancelada.',
 	'booking not found': 'No se encontró la reunión (quizá ya se movió o se canceló).',
 	'host_id is required': 'Elige a quién pasar la reunión.',
-	'admin access required': 'Solo el propietario y los administradores pueden pasar reuniones a otra persona.'
+	// The fork's guard answers a member precisely; this one is reached only without it.
+	'admin access required': 'Solo puedes pasar a otra persona las sesiones que atiendes tú.'
 };
+
+/** Upstream cancel errors are English (POST /v1/bookings/{id}/cancel). */
+const CANCEL_ERRORS: Record<string, string> = {
+	'booking not found': 'No se encontró la reunión (quizá ya se movió o se canceló).',
+	'booking already cancelled': 'Esta reunión ya estaba cancelada.',
+	'internal error': 'No se pudo cancelar la reunión. Inténtalo de nuevo.'
+};
+
+export function cancelErrorText(e: unknown): string {
+	const msg = e instanceof Error ? e.message : String(e ?? '');
+	return CANCEL_ERRORS[msg] ?? (msg || 'No se pudo cancelar la reunión.');
+}
 
 export function reassignErrorText(e: unknown): string {
 	const msg = e instanceof Error ? e.message : String(e ?? '');

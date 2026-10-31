@@ -7,7 +7,10 @@ import { page, userEvent } from 'vitest/browser';
 import type { Booking, User } from '$lib/api';
 
 const gets: string[] = [];
+const posts: [string, unknown][] = [];
 let listResponse: { items: Booking[]; total: number; counts: { upcoming: number; past: number } };
+// When set, reassign-candidates fails with it (an Error carrying the HTTP status, as apiFetch).
+let candidatesError: (Error & { status?: number }) | null = null;
 
 vi.mock('$lib/api', async (importOriginal) => {
 	const mod = await importOriginal<typeof import('$lib/api')>();
@@ -22,10 +25,23 @@ vi.mock('$lib/api', async (importOriginal) => {
 				if (path === '/v1/event-types') return { items: [] };
 				if (path === '/v1/users') return [];
 				if (path === '/v1/teams') return { items: [] };
+				if (path.endsWith('/reassign-candidates')) return [{ id: 'm2', name: 'Mentor Dos', area: 'mentoria' }];
+				return {};
+			},
+			post: async (path: string, body: unknown) => {
+				posts.push([path, body]);
 				return {};
 			}
 		},
-		teamApi: { ...mod.teamApi, getSettings: async () => ({}) }
+		teamApi: {
+			...mod.teamApi,
+			getSettings: async () => ({}),
+			reassignCandidates: async (id: string) => {
+				gets.push(`/v1/bookings/${id}/reassign-candidates`);
+				if (candidatesError) throw candidatesError;
+				return [{ id: 'm2', name: 'Mentor Dos', area: 'mentoria' as const }];
+			}
+		}
 	};
 });
 
@@ -60,6 +76,8 @@ function booking(id: string, over: Partial<Booking>): Booking {
 
 beforeEach(() => {
 	gets.length = 0;
+	posts.length = 0;
+	candidatesError = null;
 	try { localStorage.removeItem('agenda.bookings.scope.me'); } catch { /* fine */ }
 	currentUser.set(ME);
 	prefs.set({ timezone: 'America/Lima', time_format: '12h', week_start: 1, date_format: 'dmy' });
@@ -262,5 +280,123 @@ describe('Reservas: generic picture, state chips and the history', () => {
 			expect(last.get('status')).toBeNull();
 		});
 		expect(document.querySelector('[aria-label="Filtrar el historial"]')).toBeNull();
+	});
+});
+
+// Owner, 31 Oct 2026: a mentor or support person passes and cancels THEIR OWN sessions from
+// here, and a cancellation always says why (the client gets the reason by WhatsApp).
+describe('Reservas: a mentor passes and cancels their own sessions, with a reason', () => {
+	const MEMBER = { id: 'me', name: 'Mentor Uno', is_admin: false, area: 'mentoria', timezone: 'America/Lima' } as unknown as User;
+
+	beforeEach(() => {
+		listResponse.items = listResponse.items.map((b) => ({ ...b, area: 'mentoria' as const }));
+	});
+
+	test('only on their own session: "Pasar a otra persona" and "Cancelar reunión"', async () => {
+		await page.viewport(375, 812);
+		currentUser.set(MEMBER);
+		render(Page);
+		await expect.element(page.getByText('Cliente a')).toBeVisible();
+		await page.getByRole('button', { name: 'Ver detalles' }).first().click();
+		await expect.element(page.getByRole('button', { name: 'Pasar a otra persona' })).toBeVisible();
+		await expect.element(page.getByRole('button', { name: 'Cancelar reunión' })).toBeVisible();
+
+		// Someone else's session (a Group seat, say): neither action - the server would refuse.
+		await userEvent.click(page.getByText('Cliente b'));
+		await expect.element(page.getByText('b@ejemplo.com')).toBeVisible();
+		expect(page.getByRole('button', { name: 'Pasar a otra persona' }).elements()).toHaveLength(0);
+		expect(page.getByRole('button', { name: 'Cancelar reunión' }).elements()).toHaveLength(0);
+
+		// Passing their own: the candidates of their área, and the person chosen is told.
+		await userEvent.click(page.getByText('Cliente a'));
+		await page.getByRole('button', { name: 'Pasar a otra persona' }).click();
+		await vi.waitFor(() => expect(gets.some((g) => g === '/v1/bookings/a/reassign-candidates')).toBe(true));
+		await expect.element(page.getByText(/de que le pasaste la sesión/)).toBeVisible();
+		expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(375);
+	});
+
+	test('the reason is required (3 letters) and is sent as typed', async () => {
+		await page.viewport(375, 812);
+		currentUser.set(MEMBER);
+		render(Page);
+		await expect.element(page.getByText('Cliente a')).toBeVisible();
+		await page.getByRole('button', { name: 'Ver detalles' }).first().click();
+		await page.getByRole('button', { name: 'Cancelar reunión' }).click();
+		const dialog = page.getByRole('alertdialog');
+		await expect.element(dialog).toBeVisible();
+		expect(dialog.element().textContent).toContain('obligatorio');
+		const confirm = () => [...dialog.element().querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Cancelar reunión')!;
+		expect(confirm().disabled).toBe(true);
+		await expect.element(page.getByText('Escribe el motivo (al menos 3 letras).')).toBeVisible();
+
+		await page.getByRole('textbox', { name: /Motivo/ }).fill('  no ');
+		expect(confirm().disabled).toBe(true);
+		confirm().click();
+		expect(posts).toHaveLength(0);
+
+		await page.getByRole('textbox', { name: /Motivo/ }).fill('  Tuve un imprevisto familiar  ');
+		await vi.waitFor(() => expect(confirm().disabled).toBe(false));
+		confirm().click();
+		await vi.waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0]).toEqual(['/v1/bookings/a/cancel', { reason: 'Tuve un imprevisto familiar' }]);
+	});
+
+	test('no "Pasar" button the server would refuse: another área, no área, an unpaid hold', async () => {
+		await page.viewport(375, 812);
+		currentUser.set(MEMBER);
+		listResponse = {
+			items: [
+				booking('s', { area: 'soporte' }),
+				booking('n', {}),
+				booking('p', { area: 'mentoria', payment_status: 'pending' })
+			],
+			total: 3,
+			counts: { upcoming: 3, past: 0 }
+		};
+		render(Page);
+		for (const id of ['s', 'n', 'p']) {
+			await userEvent.click(page.getByText(`Cliente ${id}`));
+			await expect.element(page.getByText(`${id}@ejemplo.com`)).toBeVisible();
+			expect(page.getByRole('button', { name: 'Pasar a otra persona' }).elements()).toHaveLength(0);
+			// Cancelling their own session stays possible.
+			await expect.element(page.getByRole('button', { name: 'Cancelar reunión' })).toBeVisible();
+		}
+	});
+
+	test('a refusal of the candidates list offers no «Reintentar»; a network failure does', async () => {
+		await page.viewport(375, 812);
+		currentUser.set(MEMBER);
+		const refusal = new Error('Esta sesión ya empezó o ya pasó: solo se pasan las sesiones que todavía no empiezan.') as Error & { status?: number };
+		refusal.status = 409;
+		candidatesError = refusal;
+		render(Page);
+		await expect.element(page.getByText('Cliente a')).toBeVisible();
+		await page.getByRole('button', { name: 'Ver detalles' }).first().click();
+		await page.getByRole('button', { name: 'Pasar a otra persona' }).click();
+		await expect.element(page.getByText(/ya empezó o ya pasó/)).toBeVisible();
+		expect(page.getByRole('button', { name: 'Reintentar' }).elements()).toHaveLength(0);
+		// Nothing about webhooks for a mentor.
+		expect(document.body.textContent).not.toContain('webhook');
+
+		const down = new Error('Failed to fetch') as Error & { status?: number };
+		candidatesError = down;
+		await page.getByRole('button', { name: 'Cancelar', exact: true }).click();
+		await page.getByRole('button', { name: 'Pasar a otra persona' }).click();
+		await expect.element(page.getByText('No se pudo cargar la lista de personas.')).toBeVisible();
+		await expect.element(page.getByRole('button', { name: 'Reintentar' })).toBeVisible();
+	});
+
+	test('cancelling their own session: only the client is told', async () => {
+		await page.viewport(375, 812);
+		currentUser.set(MEMBER);
+		render(Page);
+		await expect.element(page.getByText('Cliente a')).toBeVisible();
+		await page.getByRole('button', { name: 'Ver detalles' }).first().click();
+		await page.getByRole('button', { name: 'Cancelar reunión' }).click();
+		const dialog = page.getByRole('alertdialog');
+		await expect.element(dialog).toBeVisible();
+		const text = dialog.element().textContent ?? '';
+		expect(text).toContain('Se avisará al cliente con el motivo');
+		expect(text).not.toContain('quien atiende');
 	});
 });

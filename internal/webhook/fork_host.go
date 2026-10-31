@@ -9,16 +9,23 @@ package webhook
 // flag), and 5 minutes before the start another one with the link to enter. Owner request
 // (5 Oct 2026): when a session is cancelled, the host is told too, with the reason.
 //
-// Three events (FunnelChat cannot branch on "event"; the three share one recipient and the
+// Five events (FunnelChat cannot branch on "event"; the five share one recipient and the
 // same two keys, so they may share a webhook - TeamWebhookGuard refuses only host + client):
 //
 //	booking.host_created      every creation path (handler.dispatchBookingConfirmation)
-//	                          and "Pasar a otra persona" (handler.ReassignBooking, new host)
 //	booking.host_reminder_5m  the "webhook.reminder" job of kind host_5m, at start - 5 min,
 //	                          to whoever hosts the booking WHEN it runs
 //	booking.host_cancelled    every cancel (handler.cancelSideEffects: panel, /manage and
 //	                          its /c short link, MCP), to whoever hosted it at that moment,
 //	                          with {motivo}; never for an unpaid Stripe hold (no host_created)
+//	booking.host_reassigned   "Pasar a otra persona" (handler.teamReassignNotices), to the NEW
+//	                          host, with {asignado_por} and {mentor_anterior}; not when the new
+//	                          host did it themselves (owner request, 31 Oct 2026)
+//	booking.host_unassigned   the same move, to the PREVIOUS host (p.HostID = them, so the
+//	                          number, the webhooks matched and the zone of {fecha_mentor} are
+//	                          theirs; {mentor} is who attends now); not when they did it. Its
+//	                          payload's host_name is still the CURRENT host (enrich reads the
+//	                          booking) - flow 49707 maps only host_whatsapp and the text.
 //
 // The FunnelChat flow sends data.host_whatsapp_message to data.host_whatsapp. The number is
 // the host's own (fork_member_phones: set in their profile, or by the owner/an admin from
@@ -121,11 +128,15 @@ func (s *Service) enrichHostWhatsApp(ctx context.Context, event string, bd *enri
 	if moment == "" || bd.core.ID == "" || !selectsField(matching, FieldHostWhatsAppMessage) {
 		return
 	}
+	// The zone is the RECIPIENT's (p.HostID, whose number hostNotice read), not the booking's
+	// current host: for host_unassigned they differ - the previous host reads the date in their
+	// own zone. For every other host notice the two are the same person.
 	var hostTZ, room, locType string
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(iana_timezone, '') FROM users WHERE id = ?`, bd.core.HostID).Scan(&hostTZ)
 	_ = s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(u.iana_timezone, ''), COALESCE(b.livekit_room, ''), COALESCE(b.location_type, '')
-		FROM bookings b JOIN users u ON u.id = b.host_id
-		WHERE b.id = ?`, bd.core.ID).Scan(&hostTZ, &room, &locType)
+		SELECT COALESCE(livekit_room, ''), COALESCE(location_type, '') FROM bookings WHERE id = ?`,
+		bd.core.ID).Scan(&room, &locType)
 
 	tmpl := s.whatsAppTemplate(ctx, bd.core.ID, moment)
 	// {fecha}, {dia} and {hora} are NOT the client's start_local texts here: in a host text
@@ -150,10 +161,17 @@ func (s *Service) enrichHostWhatsApp(ctx context.Context, event string, bd *enri
 	}
 	if moment == WhatsAppHostCancelled {
 		v.Motivo = bd.core.CancellationReason
-	} else if UsesMarker(tmpl, "enlace_mentor") {
-		// Never for a cancellation: there is nothing to enter, and no /h code or host room
-		// token should be minted for a cancelled session (RenderWhatsAppMoment drops it too).
+	}
+	if !hostMomentWithoutLink(moment) && UsesMarker(tmpl, "enlace_mentor") {
+		// Never for a cancellation nor for a session passed to someone else: there is nothing
+		// for the recipient to enter, and no /h code or host room token should be minted for
+		// them (RenderWhatsAppMoment drops it too).
 		v.EnlaceMentor = s.hostJoinLink(ctx, bd.core.ID, bd.core.HostID, room, locType, bd.core.LocationValue)
+	}
+	if IsHostReassignMoment(moment) {
+		if r, ok := reassignmentFrom(ctx); ok {
+			v.AsignadoPor, v.MentorAnterior = s.reassignNames(ctx, r)
+		}
 	}
 	bd.hostWhatsAppMessage = RenderWhatsAppMoment(moment, tmpl, v)
 }

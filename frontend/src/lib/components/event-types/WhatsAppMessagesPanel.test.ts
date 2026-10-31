@@ -1,13 +1,16 @@
 // Fork: the event type's WhatsApp tab with the host notices ("Avisos al mentor o soporte")
 // at phone width. The host section has its own chips (they insert into ITS boxes), a host
-// text using the client's link is flagged before saving, all nine texts go in one PUT, and
+// text using the client's link is flagged before saving, all twelve texts go in one PUT, and
 // the server-rendered example shows both audiences. The third host text, «Sesión cancelada»
 // (host_cancelled), takes {motivo} - which no other host text may use.
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { render, cleanup } from 'vitest-browser-svelte';
 import { page } from 'vitest/browser';
 
-const MOMENTS = ['created', 'reminder_morning', 'reminder_1h', 'reminder_5m', 'cancelled', 'rescheduled', 'host_created', 'host_reminder_5m', 'host_cancelled'];
+const MOMENTS = [
+	'created', 'reminder_morning', 'reminder_1h', 'reminder_5m', 'cancelled', 'rescheduled', 'reassigned',
+	'host_created', 'host_reminder_5m', 'host_cancelled', 'host_reassigned', 'host_unassigned'
+];
 const blank = () => Object.fromEntries(MOMENTS.map((m) => [m, '']));
 const defaults = {
 	...blank(),
@@ -167,6 +170,54 @@ describe('WhatsAppMessagesPanel with the host notices, 375 px', () => {
 		await settle(() => expect(ta('cancelled').value).toBe('{motivo}'));
 		expect(ta('created').value).toBe('');
 		expect(container.textContent).not.toContain('solo sirve en los mensajes de cancelación');
+	});
+
+	test('"Pasar a otra persona": the client\'s «Cambio de mentor» and the two host texts, their chips and checks', async () => {
+		const { container } = await render(Panel, { slug: 'mentoria-privada' });
+		await settle(() => expect(container.querySelector('#wa-host_unassigned')).not.toBeNull());
+		const ta = (k: string) => container.querySelector<HTMLTextAreaElement>(`#wa-${k}`)!;
+		const chips = (k: string) => [...container.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent?.trim() === k);
+		expect(container.textContent).toContain('7. Cambio de mentor');
+		expect(container.textContent).toContain('4. Te asignaron una sesión');
+		expect(container.textContent).toContain('5. Pasaron tu sesión a otra persona');
+		expect(container.textContent).toContain('Cuando cambia la fecha.');
+		expect(container.textContent).toContain('los cinco avisos pueden ir en el mismo webhook');
+		expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(375);
+
+		// {asignado_por} is a host chip only; with «Nueva sesión agendada» in use it goes into
+		// «Te asignaron una sesión». The client {mentor_anterior} goes into «Cambio de mentor».
+		expect(chips('{asignado_por}')).toHaveLength(1);
+		expect(chips('{mentor_anterior}')).toHaveLength(2);
+		chips('{asignado_por}')[0].click();
+		await settle(() => expect(ta('host_reassigned').value).toBe('{asignado_por}'));
+		expect(ta('host_created').value).toBe('');
+		chips('{mentor_anterior}')[0].click();
+		await settle(() => expect(ta('reassigned').value).toBe('{mentor_anterior}'));
+		expect(ta('created').value).toBe('');
+		expect(button(container, 'Guardar mensajes')!.disabled).toBe(false);
+
+		// The checks, word for word with the server.
+		setValue(ta('host_unassigned'), 'Entra: {enlace_mentor}');
+		await settle(() => expect(container.textContent).toContain('{enlace_mentor} no sirve en el aviso de sesión pasada a otra persona: esa sesión ya no es suya.'));
+		expect(button(container, 'Guardar mensajes')!.disabled).toBe(true);
+		setValue(ta('host_unassigned'), '');
+		setValue(ta('reassigned'), 'Lo pasó {asignado_por}');
+		await settle(() => expect(container.textContent).toContain('{asignado_por} solo sirve en los avisos al mentor o soporte cuando se pasa una sesión.'));
+		setValue(ta('reassigned'), 'Ahora te atiende {mentor} (antes {mentor_anterior}).');
+		setValue(ta('rescheduled'), 'Antes {mentor_anterior}');
+		await settle(() => expect(container.textContent).toContain('{mentor_anterior} solo sirve en los mensajes de cambio de mentor.'));
+		setValue(ta('rescheduled'), '');
+		await settle(() => expect(button(container, 'Guardar mensajes')!.disabled).toBe(false));
+		button(container, 'Guardar mensajes')!.click();
+		await settle(() => expect(put).toHaveBeenCalledTimes(1));
+		const body = put.mock.calls[0][1];
+		expect(body.reassigned).toBe('Ahora te atiende {mentor} (antes {mentor_anterior}).');
+		expect(body.host_reassigned).toBe('{asignado_por}');
+
+		button(container, 'Ver ejemplo')!.click();
+		await settle(() => expect(container.textContent).toContain('texto de host_unassigned'));
+		expect(container.textContent).toContain('texto de reassigned');
+		expect(container.textContent).toContain('texto de host_reassigned');
 	});
 
 	test('the example shows the client and the host messages', async () => {

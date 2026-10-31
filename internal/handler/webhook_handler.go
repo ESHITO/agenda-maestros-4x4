@@ -23,6 +23,7 @@ var validWebhookEvents = []string{
 	// Fork: the host notices (webhook/fork_host.go). They may share a webhook with each
 	// other (one recipient), never with a client event (TeamWebhookGuard).
 	webhook.EventHostCreated, webhook.EventHostReminder5m, webhook.EventHostCancelled,
+	webhook.EventHostReassigned, webhook.EventHostUnassigned, // "Pasar a otra persona": new / previous host
 }
 
 func (h *Handler) CreateWebhook(w http.ResponseWriter, r *http.Request) {

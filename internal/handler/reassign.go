@@ -69,7 +69,7 @@ func (h *Handler) ListUserUpcomingBookings(w http.ResponseWriter, r *http.Reques
 // Calendar event and notifies the attendee and the new host.
 func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 	actor, ok := userFromContext(r.Context())
-	if !ok || !actor.IsAdmin {
+	if !ok || !(actor.IsAdmin || teamMemberReassignApproved(r.Context(), r.PathValue("id"), actor.ID)) { // fork: a member's own session, approved by TeamReassignGuard (fork_team_supervision.go)
 		h.writeError(w, http.StatusForbidden, "admin access required")
 		return
 	}
@@ -151,6 +151,8 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 	// Side effects: move the calendar event and notify attendee + new host.
 	bCopy := *updated
 	newHostID := req.HostID
+	// Fork: who passed it - never told about their own action (teamReassignNotices).
+	actorID := actor.ID
 	go func() { // #nosec G118 -- deliberately its own context.Background(); the request context is cancelled the moment this handler returns
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -162,8 +164,8 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 		if err := h.replaceWebhookReminders(ctx, bCopy.ID, bCopy.StartAt); err != nil {
 			h.logger.Error("reassign: replace webhook reminders", "error", err, "booking_id", bCopy.ID)
 		}
-		if newHostID != oldHostID { // fork: the NEW host's WhatsApp, before the calendar can use up ctx (fork_host_notices.go)
-			h.enqueueHostNotice(ctx, webhook.EventHostCreated, &bCopy)
+		if newHostID != oldHostID { // fork: the new and the previous host's WhatsApp, before the calendar can use up ctx (fork_host_notices.go)
+			h.teamReassignNotices(ctx, &bCopy, oldHostID, actorID)
 		}
 
 		// Move the Google Calendar event: remove from the old host, recreate on
@@ -229,6 +231,10 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// Fork: a fresh budget (the e-mails can spend ctx), marked as a reassignment so the
+		// client gets the "reassigned" text on this booking.rescheduled (fork_host_notices.go).
+		ctx, rcancel := h.teamReassignContext(oldHostID, newHostID, actorID)
+		defer rcancel()
 		if h.webhookSvc != nil {
 			if err := h.webhookSvc.Enqueue(ctx, "booking.rescheduled", webhook.BookingPayload{
 				ID:            bCopy.ID,

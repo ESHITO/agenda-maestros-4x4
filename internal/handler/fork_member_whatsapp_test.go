@@ -219,6 +219,14 @@ func TestTeamWebhookGuard_hostNotices(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("client + host cancellation in one webhook: %d", rec.Code)
 	}
+	// "Pasar a otra persona" (31 Oct 2026): its two host notices join the owner's host webhook;
+	// never the client's booking.rescheduled, which carries the client's "reassigned" text.
+	mustStatus(t, call(http.MethodPost, ownerKey, "", `{"url":"https://x.example.com","events":["booking.host_created","booking.host_cancelled","booking.host_reassigned","booking.host_unassigned"]}`),
+		http.StatusNoContent, "the reassign host notices with the other host notices")
+	rec = call(http.MethodPost, ownerKey, "", `{"url":"https://x.example.com","events":["booking.rescheduled","booking.host_reassigned"]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("client rescheduled + host_reassigned in one webhook: %d", rec.Code)
+	}
 	rec = call(http.MethodPost, member, "", `{"url":"https://x.example.com","events":["booking.host_created"],"fields":["host_whatsapp_message"]}`)
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("member selecting host_whatsapp_message: %d", rec.Code)
@@ -233,8 +241,8 @@ func TestTeamWebhookGuard_hostNotices(t *testing.T) {
 		t.Errorf("PATCH mixing: %d", rec.Code)
 	}
 	mustStatus(t, call(http.MethodPatch, ownerKey, whID, `{"fields":["host_whatsapp","host_whatsapp_message"]}`), http.StatusNoContent, "PATCH fields only")
-	if passed != 5 {
-		t.Errorf("the handler ran %d times; want 5", passed)
+	if passed != 6 {
+		t.Errorf("the handler ran %d times; want 6", passed)
 	}
 }
 

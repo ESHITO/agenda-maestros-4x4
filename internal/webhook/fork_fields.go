@@ -29,14 +29,23 @@ const (
 // recipient (data.host_whatsapp). The payload is the booking.created shape, minus every
 // client destination (applyAudience).
 const (
-	EventHostCreated    = "booking.host_created"     // on creation (every path) and when the session passes to another person
+	EventHostCreated    = "booking.host_created"     // on creation (every path) - never on "Pasar a otra persona"
 	EventHostReminder5m = "booking.host_reminder_5m" // start - 5 min, to the CURRENT host
 	EventHostCancelled  = "booking.host_cancelled"   // on every cancel (handler.cancelSideEffects), to the host at that moment
+	// "Pasar a otra persona" (handler.ReassignBooking, owner request 31 Oct 2026). Never to the
+	// person who did it (a mentor passing their own session gets no host_unassigned; an admin
+	// taking a session gets no host_reassigned).
+	EventHostReassigned = "booking.host_reassigned" // to the NEW host: "te asignaron una sesión"
+	EventHostUnassigned = "booking.host_unassigned" // to the PREVIOUS host: "pasaron tu sesión a otra persona"
 )
 
 // IsHostEvent reports whether event is one of the host notices.
 func IsHostEvent(event string) bool {
-	return event == EventHostCreated || event == EventHostReminder5m || event == EventHostCancelled
+	switch event {
+	case EventHostCreated, EventHostReminder5m, EventHostCancelled, EventHostReassigned, EventHostUnassigned:
+		return true
+	}
+	return false
 }
 
 // fallbackLocaleCode is the start_local* locale when the booking stores none this build

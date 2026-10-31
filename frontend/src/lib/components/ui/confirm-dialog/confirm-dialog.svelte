@@ -11,6 +11,7 @@
 		confirmText = 'Confirm',
 		cancelText = 'Cancel',
 		destructive = false,
+		confirmDisabled = false,
 		onConfirm,
 		children
 	}: {
@@ -20,6 +21,8 @@
 		confirmText?: string;
 		cancelText?: string;
 		destructive?: boolean;
+		/** Disables the confirm button (e.g. while a required field in `children` is empty). */
+		confirmDisabled?: boolean;
 		onConfirm?: () => void;
 		/** Optional extra content between the description and the buttons (e.g. a reason field). */
 		children?: Snippet;
@@ -63,7 +66,8 @@
 				</AlertDialogPrimitive.Cancel>
 				<AlertDialogPrimitive.Action
 					class={buttonVariants({ variant: destructive ? 'destructive' : 'default' })}
-					onclick={() => { open = false; onConfirm?.(); }}
+					disabled={confirmDisabled}
+					onclick={() => { if (confirmDisabled) return; open = false; onConfirm?.(); }}
 				>
 					{confirmText}
 				</AlertDialogPrimitive.Action>

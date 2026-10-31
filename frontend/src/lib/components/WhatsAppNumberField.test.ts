@@ -105,7 +105,7 @@ describe('WhatsAppNumberField at 375 px', () => {
 		await settle(() => expect(container.textContent).toContain('+51 987 654 321'));
 		[...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Quitar')!.click();
 		await settle(() => expect(document.body.textContent).toContain('¿Quitar tu WhatsApp?'));
-		expect(document.body.textContent).toContain('(nueva sesión, «faltan 5 minutos» y sesión cancelada)');
+		expect(document.body.textContent).toContain('(nueva sesión, «faltan 5 minutos», sesión cancelada y cambios de mentor)');
 	});
 
 	test('with no number, Perfil opens the form on the profile country', async () => {

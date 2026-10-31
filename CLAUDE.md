@@ -254,19 +254,27 @@ on the upstream `webhook_deliveries`. **No new trigger may name another table** 
 - **`whatsapp_message`** (`internal/webhook/fork_whatsapp.go`): the finished WhatsApp text, composed
   by the agenda because FunnelChat cannot compute times, branch or drop lines. One text per event
   type and moment (`created`, `reminder_morning`, `reminder_1h`, `reminder_5m`, `cancelled`,
-  `rescheduled`; `WhatsAppMomentForEvent` maps the six events, others carry none) in
+  `rescheduled`, `reassigned`; `WhatsAppMomentForEvent` maps the six events, others carry none;
+  **`reassigned` has no event**: it is the client's text of "Pasar a otra persona" and travels on
+  `booking.rescheduled` when the handler puts a `webhook.Reassignment` in the Enqueue context -
+  `clientMomentFor` in `webhook/fork_reassign.go`, also used by `WhatsAppNeedsManageURL`, so the
+  handler passes the SAME context to `webhookManageURL`; without one, `rescheduled` = a real change of date) in
   `event_type_whatsapp_messages` (CASCADE on the event type; moment validated in Go, no CHECK); no
   row = the Go default (`defaultWhatsAppMessages`). Markers `{nombre} {mentor} {tipo} {tema} {fecha}
   {dia} {hora} {enlace} {cancelar} {motivo}` (case-insensitive, `{día}` too); `{tema}` = the answer
   to the event type's **first** `text` question (not the first answered one); `{fecha}` =
   start_local_long, `{dia}`/`{hora}` in the client's zone; `{motivo}` only in `cancelled` (and the host's
-  `host_cancelled`, below; refused on save anywhere else). **A line
+  `host_cancelled`, below; refused on save anywhere else); `{mentor_anterior}` (who attended before the
+  move) only in `reassigned` and the two host reassign texts, `{asignado_por}` (who passed it) only in
+  those two host texts - never the client's; `{mentor}` is always who attends NOW. **The cancel reason
+  reaches the client only if the `cancelled` text has `{motivo}`** - a saved text without it (production's
+  T and S had none until 31 Oct 2026) silently drops it; copies send their template's texts. **A line
   with any known marker that resolves empty is dropped whole**; unknown markers stay as written;
   values are squeezed to one line and never re-scanned (a name typed as `{cancelar}` stays text).
   Rendered only when a receiving webhook explicitly selected the field (it is appended to
   `AllFields`, never in `defaultFields`), in `Enqueue` right after `enrich`. API (owner of the event
   type, `eventTypeIDForOwner` - same rule as editing it): `GET/PUT /v1/event-types/{slug}/whatsapp-messages`
-  (six strings, `""` = default; PUT: omitted = unchanged; plus `defaults` in the answer) and
+  (one string per moment - twelve: the client's seven, the host's five; `""` = default; PUT: omitted = unchanged; plus `defaults` in the answer) and
   `POST .../preview` (renders the given texts with sample data **in Go** - `RenderWhatsApp` is the
   only renderer; the panel never fills markers). Panel: event type → tab **WhatsApp**
   (`WhatsAppMessagesPanel.svelte`, saved on its own; kept mounted so unsaved texts survive a tab
@@ -333,9 +341,11 @@ on the upstream `webhook_deliveries`. **No new trigger may name another table** 
   is the server's `order=asc|desc`, never a page sort. Filters fold behind "Filtros" below md. In the
   details the notices take 4 columns only from a 42rem-wide box, a `@container` query, since the
   viewport ignores the desktop sidebar; and
-  "Cancelar reunión" (future confirmed only,
-  `ConfirmDialog` with an optional reason sent as typed - it used to send the English "cancelled
-  by admin"). `ConfirmDialog` takes an optional `children` snippet for that field.
+  "Cancelar reunión" (future confirmed only; owner/admins on any booking, everyone else only on the
+  ones they host - `canCancel`, the server's `Cancel` is keyed on host_id; `ConfirmDialog` with a
+  **required** reason in the panel since 31 Oct 2026 - ≥ 3 letters like manage.html, confirm disabled
+  via `ConfirmDialog`'s `confirmDisabled` prop, sent as typed; the API and MCP keep it optional; errors
+  in Spanish by `cancelErrorText` in `lib/api.ts`). `ConfirmDialog` takes an optional `children` snippet for that field.
   **Tabs and history** (owner, 30 Sep 2026; `handler/fork_booking_history.go`, `booking/fork_list.go`):
   Próximas = `when=upcoming` (confirmed, not ended, in progress included); Pasadas = `when=history` =
   ended OR cancelled at any date, ordered by when it entered the history (cancelled: `updated_at`, no
@@ -368,37 +378,57 @@ on the upstream `webhook_deliveries`. **No new trigger may name another table** 
   on the WhatsApp tab saves the texts (`saveFromShortcut`), not the event type. The Webhooks page
   shows "No se pudo cargar" + Reintentar when `GET /v1/webhooks/settings` fails, never the defaults.
 - **Notices to the HOST** (owner, 2 Oct 2026; `webhook/fork_host.go`, `handler/fork_host_notices.go`):
-  events `booking.host_created` (`dispatchBookingConfirmation` on every creation path, and "Pasar a otra
-  persona" for the NEW host), `booking.host_reminder_5m` (job kind `host_5m`, start - 5 min, sent to whoever
-  hosts WHEN it runs) and `booking.host_cancelled` (owner, 5 Oct 2026: queued ONCE per cancellation from
+  events `booking.host_created` (`dispatchBookingConfirmation` on every creation path - NOT on "Pasar a
+  otra persona" any more), `booking.host_reminder_5m` (job kind `host_5m`, start - 5 min, sent to whoever
+  hosts WHEN it runs), **`booking.host_reassigned` / `booking.host_unassigned`** (owner, 31 Oct 2026:
+  "Pasar a otra persona" - `teamReassignNotices` in `fork_host_notices.go`, one line in `ReassignBooking`;
+  the NEW host gets host_reassigned - the client's data like «Nueva sesión agendada», date in THEIR zone,
+  `{asignado_por}` + `{mentor_anterior}`; the PREVIOUS host gets host_unassigned with payload `host_id` =
+  them, so their number, their webhooks and their zone - `enrichHostWhatsApp` reads the zone of
+  `p.HostID`, the RECIPIENT, never `bookings.host_id`; its `host_name` is still the current host (enrich
+  reads the booking), harmless: flow 49707 maps only host_whatsapp + the text. **Never to the person who
+  did it**: a mentor passing their own session gets no host_unassigned, an admin taking one no
+  host_reassigned. The client gets `booking.rescheduled` with the `reassigned` text on a fresh
+  `cancelNoticesTimeout` context from `teamReassignContext`) and `booking.host_cancelled` (owner, 5 Oct 2026: queued ONCE per cancellation from
   `cancelSideEffects` - panel, `/manage` and its `/c` link, MCP - to the host at cancel time, payload
-  `cancellation_reason`; queued just before the client's `booking.cancelled`, which tests use as the "side
+  `cancellation_reason`; **not when the host cancelled it themselves** - `cancelSideEffects(b, actorID)`: the panel and
+MCP pass the signed-in user, `/manage` and the stdio MCP operator `""`, and `hostCancelNoticeFor` skips actor = host,
+the same «never about your own action» rule as reassigning; queued just before the client's `booking.cancelled`, which tests use as the "side
   effects ran" signal; both on a FRESH 15 s context after the e-mails, as in `dispatchBookingConfirmation` - slow
   SMTP can spend cancelSideEffects' 30 s alone). **Never for an unpaid Stripe hold** (`enqueueHostNotice` and the job both skip
   `payment_status = 'pending'`; the paid-later dispatch sends the one notice; `releaseUnpaidHold` and
   `worker.Poll`'s backstop are bare UPDATEs and notify nobody). A webhook may not mix a host event with a client
-  one (`TeamWebhookGuard` 400: one FunnelChat flow = one recipient); the three host events may share one, and every message says so (the
+  one (`TeamWebhookGuard` 400: one FunnelChat flow = one recipient); the five host events may share one, and every message says so (the
   400, the create error, the hint above the checkboxes: never "uno por mensaje" for the host ones). The
   panel offers these events to the owner only (Webhooks label of the new one: «Aviso al mentor/soporte: sesión
   cancelada»). Fields `host_phone` / `host_whatsapp` (destination) / `host_whatsapp_message` (owner
   only, like `whatsapp_message`); `applyAudience` makes the PAYLOAD exclusive whatever is ticked (a host
   event never carries attendee_phone/attendee_whatsapp/whatsapp_message/manage_url; a client event never a
   host field). Nothing is queued for a host with no number or archived. Texts = moments `host_created` /
-  `host_reminder_5m` / `host_cancelled` in the same `event_type_whatsapp_messages` (the event type's WhatsApp
-  tab, section «Avisos al mentor o soporte», "3. Sesión cancelada"), rendered by `RenderWhatsAppMoment`, which
+  `host_reminder_5m` / `host_cancelled` / `host_reassigned` / `host_unassigned` in the same
+  `event_type_whatsapp_messages` (the event type's WhatsApp tab, section «Avisos al mentor o soporte», "3. Sesión
+  cancelada", "4. Te asignaron una sesión", "5. Pasaron tu sesión a otra persona"; the client's "7. Cambio de
+  mentor" = `reassigned`), rendered by `RenderWhatsAppMoment`, which
   empties the other audience's values, resolves `{motivo}` only in `cancelled`/`host_cancelled`
-  (`IsCancellationMoment`; the preview uses its sample reason in both) and never `{enlace_mentor}` in
-  `host_cancelled` (no /h code or host token is minted for a cancellation). Host markers: `{cliente}` ("María Pérez
+  (`IsCancellationMoment`; the preview uses its sample reason in both), `{mentor_anterior}` only in
+  `IsReassignMoment`, `{asignado_por}` only in `IsHostReassignMoment`, and never `{enlace_mentor}` in
+  `host_cancelled` nor `host_unassigned` (`hostMomentWithoutLink`: no /h code or host token is minted for
+  them; the preview's reassign samples are «Carlos Ramírez» / «Ana Torres»). Host markers: `{cliente}` ("María Pérez
   (Perú 🇵🇪)"), `{pais_cliente}`, `{nombre_corto}` (first name + first surname), `{correo}`, `{telefono}`,
   `{fecha_mentor}` + `{pais_mentor}` (HOST's zone: profile zone, else - while it says UTC - their number's
   country's main zone, else UTC; city added when the country has several offsets), `{enlace_mentor}`. In a
   host text `{fecha}`/`{dia}`/`{hora}` are ALSO the host's clock (`HostDateValues`), never the client's.
   `WhatsAppMarkerMisuse` (mirrored word for word in `lib/host-notices.ts`) refuses `{enlace}`/`{cancelar}` in a
-  host text, `{enlace_mentor}` in a client one and in `host_cancelled`, and `{motivo}` outside the two
-  cancellation texts (a chip with `moments` inserts into the first of them when the box focused last is another one: the host
-  `{motivo}` goes to «Sesión cancelada», `{enlace_mentor}` to «Nueva sesión agendada»). In `host_cancelled` the
-  `{enlace}`/`{cancelar}` refusal never points to `{enlace_mentor}` (refused there too). Perfil «Tu WhatsApp» and
-  the remove dialog list the three notices. The Reservas cancel dialog says the person who attends is told too (when they have WhatsApp). «Ver ejemplo» uses the same host-zone
+  host text, `{enlace_mentor}` in a client one and in `host_cancelled`/`host_unassigned`, `{motivo}` outside the two
+  cancellation texts, `{mentor_anterior}` outside the three reassign texts and `{asignado_por}` outside the two
+  host ones (a chip with `moments` inserts into the first of them when the box focused last is another one: the host
+  `{motivo}` goes to «Sesión cancelada», `{enlace_mentor}` to «Nueva sesión agendada», `{asignado_por}` to «Te
+  asignaron una sesión», the client `{mentor_anterior}` to «Cambio de mentor»). In `host_cancelled` and
+  `host_unassigned` the `{enlace}`/`{cancelar}` refusal never points to `{enlace_mentor}` (refused there too). Perfil
+  «Tu WhatsApp» and the remove dialog list the notices («… sesión cancelada y cambios de mentor»). The Reservas cancel dialog says the person who attends is told too (when they have WhatsApp) - except on the viewer's
+own session («Se avisará al cliente con el motivo…»). Miembros' «resolver reuniones» requires the reason (≥ 3 letters)
+to cancel one or all, like Reservas. The WhatsApp tab warns (amber, never blocks the save) under «Cancelación» and
+«Sesión cancelada» when an own text lacks `{motivo}` (`missingReasonWarning` in `lib/host-notices.ts`). «Ver ejemplo» uses the same host-zone
   rule for the signed-in user (`HostZone` + their number; Lima only when nothing is known).
   **Numbers**: `fork_member_phones` (EnsureTeamSchema, E.164, country code required - `NormalizePhone` + the
   phone table): `GET|PUT /v1/users/me/whatsapp` (anyone, Perfil «Tu WhatsApp»), `PUT /v1/users/{id}/whatsapp`
@@ -475,6 +505,18 @@ on the upstream `webhook_deliveries`. **No new trigger may name another table** 
   persona" (`TeamReassignGuard`: same-área rule, identical for both áreas - the template's owner or a person
   with an ACTIVE copy of it; `teamReassignHost` moves host, seat, `event_type_id` to the new host's copy (or
   the template, for its owner) and remaps answers in one tx; fresh LiveKit host link, `fork_livekit_host_links`).
+  **Members pass their OWN sessions** (owner, 31 Oct 2026: mentors to mentors, soporte to soporte; admins
+  any): `teamMemberPassCheck` - hosted by them now, not cancelled, `start_at > now`, type of Mentoría/Soporte
+  (`teamRuleFor`), and their `fork_member_areas` área = the booking's; Spanish 403/409 otherwise, 400 for no
+  host_id or themselves. The guard then sets an UNEXPORTED context marker that upstream `ReassignBooking`'s
+  admin gate accepts (`teamMemberReassignApproved`, one thin edit in reassign.go - the handler without its
+  guard stays admin-only), and `teamReassignHost` re-checks host + start INSIDE the tx through
+  `booking.ReassignHostWith`'s `check` (a race = `ErrNotFound`, 404). `GET .../reassign-candidates` uses
+  the same member check. **A member never passes an unpaid Stripe hold** (`payment_status = 'pending'`: Spanish 409, and
+  the in-tx `check` refuses it too) - it may still expire and neither host would be told; admins still may. Panel:
+  `passable` = an admin, or the session's host when `b.area === $currentUser.area` and it is not a pending hold (the
+  same checks, so a member never sees a button that can only fail); the dialog's «Reintentar» shows only for a
+  network/5xx failure, never under a Spanish 4xx refusal (`routes/bookings`).
   Attendance = our token mints (`fork_livekit_mints`) refined by LiveKit webhook sessions
   (`fork_livekit_sessions`), computed per list page (`fork_attendance.go`).
 - **Team calendar, 7-day API** (`fork_team_availability.go`; its panel `TeamAvailability.svelte` was retired 6 Oct 2026 for the month view below - the endpoint and its Go tests stay): `GET /v1/team/availability?from&to&tz&area=all|mentoria|soporte[&fresh=1]`

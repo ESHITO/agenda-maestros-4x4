@@ -3,8 +3,8 @@ package handler_test
 // Fork (Agenda Maestros 4x4): booking.host_cancelled - the WhatsApp notice to the person
 // who was attending a session when it is cancelled (fork_host_notices.go, queued from
 // cancelSideEffects). Every cancel path queues exactly one, to the host at cancel time, with
-// the reason; none for a host without a number, an archived host, an unpaid Stripe hold or
-// a booking already cancelled. cancelSideEffects queues it just BEFORE the client's
+// the reason; none for a host without a number, an archived host, an unpaid Stripe hold,
+// a booking already cancelled, or a host who cancelled it themselves (hostCancelNoticeFor). cancelSideEffects queues it just BEFORE the client's
 // booking.cancelled, so waiting for that delivery settles the host notice's count.
 
 import (
@@ -112,13 +112,28 @@ func hostCancelSetup(t *testing.T) (h *handler.Handler, database *sql.DB, key, o
 	return
 }
 
-// The panel, as the owner (an admin: CancelByID), with a reason; a second cancel is a 409
-// and queues nothing more.
+// hostedByMember moves the booking to a plain member "m1" (Madrid, with a WhatsApp number)
+// and returns their key: the session is theirs, someone else cancels it.
+func hostedByMember(t *testing.T, database *sql.DB, id string) string {
+	t.Helper()
+	memberKey := addMember(t, database, "m1", "Europe/Madrid")
+	mustExec(t, database, `INSERT INTO fork_member_phones (user_id, phone, updated_at) VALUES ('m1','+34612345678','x')`)
+	mustExec(t, database, `UPDATE bookings SET host_id = 'm1' WHERE id = ?`, id)
+	return memberKey
+}
+
+// The panel, as the owner (an admin: CancelByID) cancelling a member's session, with a
+// reason: the notice goes to the member - the host at cancel time -, the date in THEIR zone;
+// a second cancel is a 409 and queues nothing more.
 func TestHostCancelled_panelAdmin(t *testing.T) {
-	h, database, key, ownerID, _, id, hostHook, clientHook := hostCancelSetup(t)
+	h, database, key, _, _, id, hostHook, clientHook := hostCancelSetup(t)
+	hostedByMember(t, database, id)
 	mustStatus(t, panelCancel(t, h, key, id, `{"reason":"El mentor tuvo un imprevisto"}`), http.StatusOK, "panel cancel")
 	got := hostCancelNotices(t, database, hostHook, clientHook, 1)
-	assertOneHostCancel(t, got, id, ownerID, "51987111222", "El mentor tuvo un imprevisto")
+	assertOneHostCancel(t, got, id, "m1", "34612345678", "El mentor tuvo un imprevisto")
+	if msg, _ := got[0]["data"].(map[string]any)["host_whatsapp_message"].(string); !strings.Contains(msg, "Hora de España") {
+		t.Errorf("the date is not in the member's own zone: %s", msg)
+	}
 
 	mustStatus(t, panelCancel(t, h, key, id, `{"reason":"otra vez"}`), http.StatusConflict, "second cancel")
 	if n := len(deliveryPayloads(t, database, hostHook)); n != 1 {
@@ -129,18 +144,34 @@ func TestHostCancelled_panelAdmin(t *testing.T) {
 	}
 }
 
-// The panel, as a plain member cancelling the session they host (booking.Service.Cancel):
-// the notice goes to THEM - the host at cancel time - not to whoever booked it first.
-func TestHostCancelled_panelMemberHostAtCancelTime(t *testing.T) {
-	h, database, _, _, _, id, hostHook, clientHook := hostCancelSetup(t)
-	memberKey := addMember(t, database, "m1", "Europe/Madrid")
-	mustExec(t, database, `INSERT INTO fork_member_phones (user_id, phone, updated_at) VALUES ('m1','+34612345678','x')`)
-	mustExec(t, database, `UPDATE bookings SET host_id = 'm1' WHERE id = ?`, id)
-	mustStatus(t, panelCancel(t, h, memberKey, id, `{}`), http.StatusOK, "member cancel")
-	got := hostCancelNotices(t, database, hostHook, clientHook, 1)
-	assertOneHostCancel(t, got, id, "m1", "34612345678", "")
-	if msg, _ := got[0]["data"].(map[string]any)["host_whatsapp_message"].(string); !strings.Contains(msg, "Hora de España") {
-		t.Errorf("the date is not in the member's own zone: %s", msg)
+// Nobody is told about their own action (owner request, 31 Oct 2026): a member cancelling
+// the session they host (booking.Service.Cancel), or the owner cancelling their own, gets no
+// host_cancelled - the client's booking.cancelled still goes, with the reason.
+func TestHostCancelled_selfCancelNotTold(t *testing.T) {
+	t.Run("member cancels their own session", func(t *testing.T) {
+		h, database, _, _, _, id, hostHook, clientHook := hostCancelSetup(t)
+		memberKey := hostedByMember(t, database, id)
+		mustStatus(t, panelCancel(t, h, memberKey, id, `{"reason":"Me enfermé"}`), http.StatusOK, "member cancel")
+		if got := hostCancelNotices(t, database, hostHook, clientHook, 1); len(got) != 0 {
+			t.Errorf("host notices = %v; want none to the member who cancelled", got)
+		}
+	})
+	t.Run("owner cancels their own session", func(t *testing.T) {
+		h, database, key, _, _, id, hostHook, clientHook := hostCancelSetup(t)
+		mustStatus(t, panelCancel(t, h, key, id, `{"reason":"Viaje"}`), http.StatusOK, "owner cancel")
+		if got := hostCancelNotices(t, database, hostHook, clientHook, 1); len(got) != 0 {
+			t.Errorf("host notices = %v; want none to the owner who cancelled", got)
+		}
+	})
+	for _, c := range []struct {
+		host, actor string
+		want        bool
+	}{
+		{"m1", "m1", false}, {"m1", "owner", true}, {"m1", "", true},
+	} {
+		if got := handler.HostCancelNoticeForTest(c.host, c.actor); got != c.want {
+			t.Errorf("hostCancelNoticeFor(%q, %q) = %v; want %v", c.host, c.actor, got, c.want)
+		}
 	}
 }
 
@@ -190,10 +221,9 @@ func TestHostCancelled_mcp(t *testing.T) {
 // (it never had a host_created) - while the client's booking.cancelled still goes.
 func TestHostCancelled_skips(t *testing.T) {
 	t.Run("host without a number", func(t *testing.T) {
-		h, database, key, ownerID := setupWorkspaceWithDB(t)
-		slug, _ := seedEventTypeHTTP(t, h, key)
-		hostHook, clientHook := hostCancelHooks(t, database, ownerID)
-		id := bookAndSettle(t, h, database, slug)
+		h, database, key, _, _, id, hostHook, clientHook := hostCancelSetup(t)
+		addMember(t, database, "m3", "America/Lima")
+		mustExec(t, database, `UPDATE bookings SET host_id = 'm3' WHERE id = ?`, id)
 		mustStatus(t, panelCancel(t, h, key, id, `{"reason":"x"}`), http.StatusOK, "cancel")
 		if got := hostCancelNotices(t, database, hostHook, clientHook, 1); len(got) != 0 {
 			t.Errorf("host notices = %d; want 0 (no number)", len(got))
@@ -212,6 +242,7 @@ func TestHostCancelled_skips(t *testing.T) {
 	})
 	t.Run("unpaid Stripe hold", func(t *testing.T) {
 		h, database, key, _, _, id, hostHook, clientHook := hostCancelSetup(t)
+		hostedByMember(t, database, id)
 		mustExec(t, database, `UPDATE bookings SET payment_status = 'pending' WHERE id = ?`, id)
 		mustStatus(t, panelCancel(t, h, key, id, `{"reason":"x"}`), http.StatusOK, "cancel")
 		if got := hostCancelNotices(t, database, hostHook, clientHook, 1); len(got) != 0 {
@@ -233,13 +264,14 @@ func (m *stallMailer) Send(ctx context.Context, _ mailer.Message) error {
 // The cancellation e-mails may spend all of cancelSideEffects' context; the host notice and
 // the client's booking.cancelled still go, on a budget of their own.
 func TestHostCancelled_slowMailDoesNotEatTheNotices(t *testing.T) {
-	h, database, key, ownerID, _, id, hostHook, clientHook := hostCancelSetup(t)
+	h, database, key, _, _, id, hostHook, clientHook := hostCancelSetup(t)
+	hostedByMember(t, database, id)
 	defer handler.SetCancelSideEffectsTimeoutForTest(300 * time.Millisecond)()
 	stall := &stallMailer{}
 	h.SetMailer(stall, "http://localhost")
 	mustStatus(t, panelCancel(t, h, key, id, `{"reason":"Sin correo"}`), http.StatusOK, "panel cancel")
 	got := hostCancelNotices(t, database, hostHook, clientHook, 1)
-	assertOneHostCancel(t, got, id, ownerID, "51987111222", "Sin correo")
+	assertOneHostCancel(t, got, id, "m1", "34612345678", "Sin correo")
 	if stall.sends.Load() == 0 {
 		t.Error("no cancellation e-mail was attempted: the test did not exercise a spent context")
 	}

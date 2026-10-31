@@ -12,6 +12,20 @@ import (
 	"github.com/calnode/calnode/internal/webhook"
 )
 
+// Every host notice may be subscribed to (FunnelChat's host webhook takes them all).
+func TestValidWebhookEvents_hostNotices(t *testing.T) {
+	for _, e := range []string{webhook.EventHostCreated, webhook.EventHostReminder5m, webhook.EventHostCancelled,
+		webhook.EventHostReassigned, webhook.EventHostUnassigned} {
+		found := false
+		for _, v := range validWebhookEvents {
+			found = found || v == e
+		}
+		if !found {
+			t.Errorf("%s is not in validWebhookEvents", e)
+		}
+	}
+}
+
 func TestPlanHostReminders(t *testing.T) {
 	start := time.Date(2026, 10, 12, 15, 0, 0, 0, time.UTC)
 	for _, c := range []struct {

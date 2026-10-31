@@ -19,9 +19,14 @@ import (
 // person's copy.
 //
 // It mirrors ReassignHost statement for statement (same errors, same no-op for the
-// current host, which skips inTx); keep the two in step. inTx must use only tx - the pool
-// is a single connection.
+// current host, which skips inTx); keep the two in step - with ONE addition: check, when
+// not nil, runs on the row as just read inside the transaction (after the cancelled check,
+// before the no-op, the busy check and any write), and its error is returned as is. The
+// team feature uses it so a mentor passing their OWN session cannot win a race against
+// another change of host or the session's start (the guard read the row earlier, in
+// another statement). inTx and check must use only tx - the pool is a single connection.
 func (s *Service) ReassignHostWith(ctx context.Context, bookingID, newHostID string,
+	check func(b *Booking) error,
 	inTx func(ctx context.Context, tx *sql.Tx, b *Booking) error) (*Booking, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -35,6 +40,11 @@ func (s *Service) ReassignHostWith(ctx context.Context, bookingID, newHostID str
 	}
 	if b.Status == "cancelled" {
 		return nil, ErrAlreadyCancelled
+	}
+	if check != nil {
+		if err := check(b); err != nil {
+			return nil, err
+		}
 	}
 	if b.HostID == newHostID {
 		return b, nil // already this host — nothing to do
