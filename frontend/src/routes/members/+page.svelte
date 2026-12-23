@@ -128,6 +128,7 @@
 		// Its own failure costs only the invites section.
 		invites = inv.status === 'fulfilled' ? inv.value : [];
 		loading = false;
+		if (m.status === 'fulfilled' && !Object.keys(noticeCopies).length) void loadNoticeCopies();
 	}
 
 	async function loadSettings() {
@@ -235,6 +236,7 @@
 		loadSettings();
 		loadOwnerTypes();
 		loadTransitions();
+		// The copy lists need the members first: loaded once the team is in (see load()).
 		// Owner report (30 Sep 2026): changes only showed after a reload. Coming back to the
 		// tab re-reads the team in place; the predefined-type settings only when the owner is
 		// not in the middle of changing them.
@@ -809,6 +811,50 @@
 		});
 		return res;
 	}
+	// --- Fork: copies of a person's host notices (owner only; fork_host_copies.go) ---
+	// A helper gets a copy of a person's notices, with a header that says whose session it is
+	// and that they are getting it too. The owner picks who follows whom.
+	type CopyPerson = { id: string; name: string; has_whatsapp: boolean; phone?: string };
+	let noticeCopies = $state<Record<string, CopyPerson[]>>({});
+	let copyBusy = $state<Record<string, boolean>>({});
+	const NO_PICK = '__none';
+
+	async function loadNoticeCopies() {
+		if (!$currentUser?.is_owner) return;
+		const next: Record<string, CopyPerson[]> = {};
+		for (const m of members) {
+			if (m.archived || !attends(m)) continue;
+			try {
+				const res = await api.get<{ people: CopyPerson[] }>(`/v1/users/${m.id}/notice-copies`);
+				next[m.id] = res.people ?? [];
+			} catch {
+				// Left out, so the block is hidden: shown as an empty list, adding someone would
+				// save over the real one (the PUT replaces it).
+			}
+		}
+		noticeCopies = next;
+	}
+	async function saveNoticeCopies(m: TeamMember, ids: string[]) {
+		copyBusy = { ...copyBusy, [m.id]: true };
+		try {
+			const res = await api.put<{ people: CopyPerson[] }>(`/v1/users/${m.id}/notice-copies`, { user_ids: ids });
+			noticeCopies = { ...noticeCopies, [m.id]: res.people ?? [] };
+			toast.success(ids.length ? 'Listo: esa persona recibirá copia de sus avisos.' : 'Listo: ya nadie recibe copia de sus avisos.');
+		} catch (e: any) {
+			toast.error(e?.message || 'No se pudo guardar.');
+		} finally {
+			copyBusy = { ...copyBusy, [m.id]: false };
+		}
+	}
+	// Whose notices this person also receives (the reverse of the lists above), for their card.
+	function followsOf(m: TeamMember): TeamMember[] {
+		return members.filter((o) => o.id !== m.id && (noticeCopies[o.id] ?? []).some((p) => p.id === m.id));
+	}
+	function copyCandidates(m: TeamMember): TeamMember[] {
+		const have = new Set((noticeCopies[m.id] ?? []).map((p) => p.id));
+		return members.filter((o) => o.id !== m.id && !o.archived && !have.has(o.id));
+	}
+
 	// Who the notices are for: whoever attends sessions (an área) and the owner (T and S are
 	// the owner's links).
 	function attends(m: TeamMember): boolean {
@@ -1159,6 +1205,42 @@
 								</div>
 							{:else if $currentUser?.is_admin && !m.archived && attends(m) && m.has_whatsapp}
 								<p class="text-xs text-muted-foreground">Tiene WhatsApp para los avisos (lo cambian esta persona o el propietario).</p>
+							{/if}
+
+							{#if isOwnerViewer && !m.archived && followsOf(m).length}
+								<p class="rounded-md border border-sky-300 bg-sky-50 px-3 py-2 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-100">
+									Además recibe una copia de los avisos de las sesiones de {followsOf(m).map((o) => o.name).join(' y ')}, con un título que dice de quién es cada sesión.
+								</p>
+							{/if}
+
+							{#if isOwnerViewer && !m.archived && attends(m) && noticeCopies[m.id]}
+								<div class="space-y-2 rounded-md border bg-background px-3 py-3">
+									<p class="text-xs font-medium text-muted-foreground">Copia de los avisos de {m.id === me?.id ? 'tus' : 'sus'} sesiones</p>
+									<p class="text-xs text-muted-foreground">
+										Quien elijas recibe también cada aviso de {m.id === me?.id ? 'tus' : 'sus'} sesiones (agendada, 5 minutos antes, cancelada, pasada a otra persona). El mensaje dice que el aviso es de {m.id === me?.id ? 'ti' : 'esta persona'} y que también le llegó, y 5 minutos antes le pide llamarle.
+									</p>
+									{#each noticeCopies[m.id] as c (c.id)}
+										<div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+											<span>
+												{c.name}{#if c.phone}<span class="ml-2 font-mono text-xs text-muted-foreground">{c.phone}</span>{/if}
+												{#if !c.has_whatsapp}<span class="text-xs text-amber-700">· sin WhatsApp, no le llega nada</span>{/if}
+											</span>
+											<Button size="sm" variant="ghost" class="text-destructive hover:text-destructive" disabled={copyBusy[m.id]}
+												onclick={() => saveNoticeCopies(m, noticeCopies[m.id].filter((x) => x.id !== c.id).map((x) => x.id))}>Quitar</Button>
+										</div>
+									{/each}
+									{#if copyCandidates(m).length && noticeCopies[m.id].length < 5}
+										<Select.Root type="single" value={NO_PICK} disabled={copyBusy[m.id]}
+											onValueChange={(v) => { if (v && v !== NO_PICK) saveNoticeCopies(m, [...noticeCopies[m.id].map((x) => x.id), v]); }}>
+											<Select.Trigger class="w-full sm:w-72">Añadir a una persona…</Select.Trigger>
+											<Select.Content>
+												{#each copyCandidates(m) as o (o.id)}
+													<Select.Item value={o.id} label={o.name}>{o.name}</Select.Item>
+												{/each}
+											</Select.Content>
+										</Select.Root>
+									{/if}
+								</div>
 							{/if}
 
 							{#if m.can_edit_appearance}

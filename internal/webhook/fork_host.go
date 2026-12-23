@@ -52,6 +52,9 @@ import (
 // (E.164). Zero for every other event.
 type hostContext struct {
 	phone string
+	// copyTo is the person a COPY of the notice is addressed to (fork_host_copies.go); "" for
+	// the host's own notice.
+	copyTo string
 }
 
 // hostNotice is Enqueue's gate for the host notices, run once some webhook would receive
@@ -68,10 +71,15 @@ func (s *Service) hostNotice(ctx context.Context, event string, p BookingPayload
 		s.log().DebugContext(ctx, "host notice skipped: no host", "event", event, "booking_id", p.ID)
 		return p, hostContext{}, true
 	}
+	// A copy goes to the number of the person who follows the host, not the host's own.
+	recipient, isCopy := p.HostID, false
+	if c, ok := noticeCopyFrom(ctx); ok {
+		recipient, isCopy = c.UserID, true
+	}
 	var phone string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT p.phone FROM fork_member_phones p JOIN users u ON u.id = p.user_id
-		WHERE p.user_id = ? AND u.archived_at IS NULL`, p.HostID).Scan(&phone)
+		WHERE p.user_id = ? AND u.archived_at IS NULL`, recipient).Scan(&phone)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		s.log().DebugContext(ctx, "host notice skipped: host has no WhatsApp number or is archived",
@@ -83,7 +91,11 @@ func (s *Service) hostNotice(ctx context.Context, event string, p BookingPayload
 		return p, hostContext{}, true
 	}
 	p.ManageURL = ""
-	return p, hostContext{phone: phone}, false
+	hc := hostContext{phone: phone}
+	if isCopy {
+		hc.copyTo = recipient
+	}
+	return p, hc, false
 }
 
 // applyAudience makes the payload address only the audience of event (see the file
@@ -132,8 +144,12 @@ func (s *Service) enrichHostWhatsApp(ctx context.Context, event string, bd *enri
 	// current host: for host_unassigned they differ - the previous host reads the date in their
 	// own zone. For every other host notice the two are the same person.
 	var hostTZ, room, locType string
+	zoneOf := bd.core.HostID
+	if hc.copyTo != "" {
+		zoneOf = hc.copyTo // a copy reads the date in ITS recipient's zone
+	}
 	_ = s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(iana_timezone, '') FROM users WHERE id = ?`, bd.core.HostID).Scan(&hostTZ)
+		`SELECT COALESCE(iana_timezone, '') FROM users WHERE id = ?`, zoneOf).Scan(&hostTZ)
 	_ = s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(livekit_room, ''), COALESCE(location_type, '') FROM bookings WHERE id = ?`,
 		bd.core.ID).Scan(&room, &locType)
@@ -162,6 +178,7 @@ func (s *Service) enrichHostWhatsApp(ctx context.Context, event string, bd *enri
 	if moment == WhatsAppHostCancelled {
 		v.Motivo = bd.core.CancellationReason
 	}
+	// A copy carries the host's entry link too (owner, 9 Dec 2026: the follower must be able to enter).
 	if !hostMomentWithoutLink(moment) && UsesMarker(tmpl, "enlace_mentor") {
 		// Never for a cancellation nor for a session passed to someone else: there is nothing
 		// for the recipient to enter, and no /h code or host room token should be minted for
@@ -174,6 +191,10 @@ func (s *Service) enrichHostWhatsApp(ctx context.Context, event string, bd *enri
 		}
 	}
 	bd.hostWhatsAppMessage = RenderWhatsAppMoment(moment, tmpl, v)
+	if hc.copyTo != "" && bd.hostWhatsAppMessage != "" {
+		hostPhone, _ := s.MemberPhone(ctx, bd.core.HostID)
+		bd.hostWhatsAppMessage = copyHeader(moment, s.userName(ctx, hc.copyTo), s.userName(ctx, bd.core.HostID), hostPhone != "") + bd.hostWhatsAppMessage
+	}
 }
 
 // hostJoinLink is {enlace_mentor}: how the HOST enters the session.

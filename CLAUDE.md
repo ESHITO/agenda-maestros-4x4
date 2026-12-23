@@ -440,6 +440,17 @@ to cancel one or all, like Reservas. The WhatsApp tab warns (amber, never blocks
   it), not archived, not cancelled, LiveKit on, inside end + grace; it mints a unique host room token whose
   hash goes to `fork_livekit_host_tokens` (accepted by `teamHostLinkCurrent` only for the current host). No
   base URL: the long host link (`SetHostRoomLinker`). A non-LiveKit web meeting gets its own link as `/e`.
+- **Copies of a host's notices** (owner, 8 and 22 Dec 2026; `webhook/fork_host_copies.go`,
+  `handler/fork_host_copies.go`): `fork_host_notice_copies(host_user_id, copy_user_id)` - a helper gets every host
+  notice of that host on their OWN number, through the same webhooks and FunnelChat flow. `Enqueue` = the host's notice,
+  then (only if that one did not fail: the reminder job retries the whole call) a second `enqueue` per helper with
+  `WithNoticeCopy` in the context: helper's number, helper's zone, the host's entry link KEPT (owner: they must be
+  able to enter), and `copyHeader(moment, …)` on top - "AVISO PARA X", the session is only X's and X is getting this same message
+  (said only when X has a number), "Llámale ahora" in `host_reminder_5m`. It goes out when the host's notice does - so none when the host cancels/passes their own
+  session, none to a helper who passed it - but the host needs no number of their own. Skipped: archived helper, no
+  number, same number as the host. `GET|PUT /v1/users/{id}/notice-copies` owner only, ≤ 5 people; the block in Miembros
+  hides itself when its list could not be read (the PUT replaces the list). **This repo is public: no real names or
+  numbers of the team in code or tests.**
 - **Event-type filter** (`internal/webhook/fork_event_types.go`): `event_type_ids` on POST/PATCH/GET
   `/v1/webhooks` (PATCH: null/omitted = unchanged); **empty = every type**, else only bookings of those
   types, for every event (one `NOT EXISTS`/`EXISTS` in `matchingWebhooks`; no booking id = no match).

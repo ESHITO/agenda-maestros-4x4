@@ -580,6 +580,16 @@ func (s *Service) WantsField(ctx context.Context, event, hostID, bookingID, fiel
 // any, includes the booking's type, and creates a webhook_deliveries + jobs row pair for
 // each. Failures are soft-errors (caller logs; a booking is already committed).
 func (s *Service) Enqueue(ctx context.Context, event string, p BookingPayload) error {
+	if err := s.enqueue(ctx, event, p); err != nil {
+		return err // no copies yet: the reminder job retries the whole Enqueue
+	}
+	// Fork: copies of a host notice for the people who follow that host's sessions
+	// (fork_host_copies.go); a failure there never fails the host's own notice.
+	s.enqueueHostCopies(ctx, event, p)
+	return nil
+}
+
+func (s *Service) enqueue(ctx context.Context, event string, p BookingPayload) error {
 	matching, err := s.matchingWebhooks(ctx, event, p.HostID, p.ID)
 	if err != nil {
 		return err

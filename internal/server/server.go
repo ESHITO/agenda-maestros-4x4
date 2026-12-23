@@ -420,6 +420,9 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("GET /v1/users/me/whatsapp", h.RequireAuth(h.GetMyWhatsApp))
 	mux.HandleFunc("PUT /v1/users/me/whatsapp", h.RequireAuth(h.PutMyWhatsApp))
 	mux.HandleFunc("PUT /v1/users/{id}/whatsapp", h.RequireAuth(h.PutUserWhatsApp))
+	// Fork: who gets a copy of a person's host notices (fork_host_copies.go), owner only.
+	mux.HandleFunc("GET /v1/users/{id}/notice-copies", h.RequireAuth(h.GetNoticeCopies))
+	mux.HandleFunc("PUT /v1/users/{id}/notice-copies", h.RequireAuth(h.PutNoticeCopies))
 	mux.HandleFunc("GET /v1/users/{id}/upcoming-bookings", h.RequireAuth(h.ListUserUpcomingBookings))
 
 	// Teams

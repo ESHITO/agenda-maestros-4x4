@@ -144,6 +144,12 @@ var forkTeamSchema = []string{
 		phone      TEXT NOT NULL,
 		updated_at TEXT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS fork_host_notice_copies (
+		host_user_id TEXT NOT NULL,
+		copy_user_id TEXT NOT NULL,
+		created_at   TEXT NOT NULL,
+		PRIMARY KEY (host_user_id, copy_user_id)
+	)`,
 	`CREATE TABLE IF NOT EXISTS fork_livekit_host_tokens (
 		token_hash TEXT PRIMARY KEY,
 		booking_id TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
